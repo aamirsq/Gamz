@@ -218,8 +218,8 @@ export const CITIES: Record<CityId, CityConfig> = {
     hasSmog: false,
     hasRain: false,
     hasPalms: false,
-    roadsideLeftSrc: '/assets/roadside/isb_left.jpg',
-    roadsideRightSrc: '/assets/roadside/isb_right.jpg',
+    roadsideLeftSrc: 'assets/roadside/isb_left.jpg',
+    roadsideRightSrc: 'assets/roadside/isb_right.jpg',
     kmcCoverage: 0,
     palette: {
       asphalt: '#343b45',
@@ -251,8 +251,8 @@ export const CITIES: Record<CityId, CityConfig> = {
     hasSmog: true,
     hasRain: false,
     hasPalms: false,
-    roadsideLeftSrc: '/assets/roadside/lhr_left.jpg',
-    roadsideRightSrc: '/assets/roadside/lhr_right.jpg',
+    roadsideLeftSrc: 'assets/roadside/lhr_left.jpg',
+    roadsideRightSrc: 'assets/roadside/lhr_right.jpg',
     kmcCoverage: 0,
     palette: {
       asphalt: '#36353a',
@@ -287,8 +287,8 @@ export const CITIES: Record<CityId, CityConfig> = {
     hasSmog: false,
     hasRain: true,
     hasPalms: true,
-    roadsideLeftSrc: '/assets/roadside/khi_left.jpg',
-    roadsideRightSrc: '/assets/roadside/khi_right.jpg',
+    roadsideLeftSrc: 'assets/roadside/khi_left.jpg',
+    roadsideRightSrc: 'assets/roadside/khi_right.jpg',
     kmcCoverage: 0.5, // 50% of Karachi roads under KMC construction & digging
     palette: {
       asphalt: '#242b33',

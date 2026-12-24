@@ -1,12 +1,16 @@
+import { Capacitor } from '@capacitor/core';
 import { Download, Smartphone } from 'lucide-react';
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+
+const APK_URL = 'https://github.com/aamirsq/Gamz/releases/latest/download/rescue-1122.apk';
 
 export function PWAInstallButton() {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
-  if (isInstalled) return null;
+  if (isInstalled || Capacitor.isNativePlatform()) return null;
 
   if (isInstallable) {
     return (
@@ -32,7 +36,8 @@ export function PWAInstallButton() {
         Get on Android
       </button>
 
-      {showGuide && (
+      {/* Rendered on <body> so the title menu cannot cover it and block its buttons. */}
+      {showGuide && createPortal(
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 pointer-events-auto">
           <div className="w-full max-w-sm bg-slate-900 border border-white/15 rounded-xl p-6 shadow-2xl text-left">
             <h3 className="font-display font-bold text-2xl text-white">
@@ -53,6 +58,15 @@ export function PWAInstallButton() {
                 </>
               )}
             </p>
+            {!isIOS && (
+              <a
+                href={APK_URL}
+                className="mt-5 w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-lg border border-emerald-400/50 text-emerald-300 font-semibold text-sm"
+              >
+                <Download className="w-4 h-4" />
+                Or download the APK
+              </a>
+            )}
             <button
               type="button"
               onClick={() => setShowGuide(false)}
@@ -61,7 +75,8 @@ export function PWAInstallButton() {
               Got it
             </button>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

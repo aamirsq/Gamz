@@ -1,3 +1,4 @@
+import { Capacitor } from '@capacitor/core';
 import { useEffect, useState } from 'react';
 
 export function OfflineIndicator() {
@@ -16,7 +17,7 @@ export function OfflineIndicator() {
     };
   }, []);
 
-  if (isOnline) return null;
+  if (isOnline || Capacitor.isNativePlatform()) return null;
 
   return (
     <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-3 py-1.5 rounded-md bg-amber-600 text-white text-xs font-mono shadow-lg">

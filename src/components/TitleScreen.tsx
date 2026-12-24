@@ -44,7 +44,7 @@ export function TitleScreen({
   };
 
   return (
-    <div className="fixed inset-0 z-20 flex flex-col justify-between p-5 md:p-10 pointer-events-none overflow-y-auto">
+    <div className="fixed inset-0 z-20 flex flex-col justify-between safe-pad [--pad:1.25rem] md:[--pad:2.5rem] pointer-events-none overflow-y-auto">
       <div
         aria-hidden="true"
         className="fixed inset-0 pointer-events-none"

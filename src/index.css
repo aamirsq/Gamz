@@ -42,3 +42,9 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Keeps controls clear of the status bar, camera cut-out and gesture bar. */
+.safe-pad {
+  padding: max(var(--pad), env(safe-area-inset-top)) max(var(--pad), env(safe-area-inset-right))
+    max(var(--pad), env(safe-area-inset-bottom)) max(var(--pad), env(safe-area-inset-left));
+}

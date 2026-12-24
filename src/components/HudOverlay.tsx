@@ -61,7 +61,7 @@ export function HudOverlay({
     hud.vehicleMode === 'helicopter_1122' || hud.vehicleMode === 'drone_1122';
 
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4">
+    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between safe-pad [--pad:0.625rem] sm:[--pad:1rem]">
       {/* Top Perimeter Row */}
       <div className="flex items-start justify-between gap-2">
         {/* Top-Left: Hospital, Google Maps rating, Distance & ECG */}
@@ -200,7 +200,7 @@ export function HudOverlay({
       {/* Bottom Perimeter Row: Comfortable Android Touch Controls + Speedometer */}
       <div className="flex items-end justify-between gap-2 pb-1">
         <div className="flex items-center gap-2 pointer-events-auto">
-          <div className="flex md:hidden items-center gap-2">
+          <div className="flex md:hidden any-pointer-coarse:flex items-center gap-2">
             <button
               type="button"
               aria-label="Steer left"
@@ -255,7 +255,7 @@ export function HudOverlay({
             onPointerUp={() => onTouchInput({ nitro: false })}
             onPointerLeave={() => onTouchInput({ nitro: false })}
             onPointerCancel={() => onTouchInput({ nitro: false })}
-            className={`md:hidden pointer-events-auto w-14 h-14 rounded-xl border flex items-center justify-center ${
+            className={`flex md:hidden any-pointer-coarse:flex pointer-events-auto w-14 h-14 rounded-xl border items-center justify-center ${
               hud.nitroActive
                 ? 'bg-cyan-500 border-cyan-200 text-slate-950'
                 : 'hud-panel text-sky-300'

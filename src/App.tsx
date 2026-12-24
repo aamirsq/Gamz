@@ -1,3 +1,5 @@
+import { App as NativeApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { GarageModal } from './components/GarageModal';
 import { HudOverlay } from './components/HudOverlay';
@@ -70,6 +72,21 @@ export default function App() {
     return () => {
       engine.dispose();
       engineRef.current = null;
+    };
+  }, []);
+
+  // Android back button: pause while driving, step back to the title, then leave the app.
+  const phaseRef = useRef(hud.phase);
+  phaseRef.current = hud.phase;
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const listener = NativeApp.addListener('backButton', () => {
+      if (phaseRef.current === 'playing') engineRef.current?.togglePause();
+      else if (phaseRef.current === 'title') void NativeApp.minimizeApp();
+      else engineRef.current?.goToTitle();
+    });
+    return () => {
+      void listener.then((l) => l.remove());
     };
   }, []);
 
