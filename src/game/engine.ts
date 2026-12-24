@@ -338,6 +338,8 @@ export class RescueGameEngine {
   private handleFocusLoss = (): void => {
     this.keys.clear();
     this.touchState = { left: false, right: false, up: false, down: false, nitro: false };
+    // Leaving the app or tab must stop the siren and the patient's vital drain.
+    if (document.hidden && this.phase === 'playing') this.togglePause();
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {

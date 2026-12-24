@@ -5,16 +5,19 @@ import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
   return {
+    // Relative URLs work on GitHub Pages (/Gamz/), on a root domain, and inside the Android app.
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
+        // The Android app ships its own files, so a service worker would only serve stale ones after an update.
+        disable: mode === 'android',
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'assets/roadside/*.jpg'],
         manifest: {
-          id: '/',
+          id: './',
           name: 'Rescue 1122: Rush Hour',
           short_name: 'Rescue 1122',
           description:
@@ -23,23 +26,23 @@ export default defineConfig(() => {
           background_color: '#0b1118',
           display: 'standalone',
           orientation: 'portrait',
-          start_url: '/',
-          scope: '/',
+          start_url: './',
+          scope: './',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: 'pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: 'pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: 'pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -47,56 +50,22 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          // Covers every asset. Also listing files in includeAssets adds them twice, which crashes the worker.
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
-          runtimeCaching: [
-            {
-              urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'google-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
-              handler: 'CacheFirst',
-              options: {
-                cacheName: 'gstatic-fonts-cache',
-                expiration: {
-                  maxEntries: 10,
-                  maxAgeSeconds: 60 * 60 * 24 * 365,
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-          ],
         },
         devOptions: {
           enabled: true,
           type: 'module',
         },
       }),
-      // Copies src/assets into dist/ so root-relative URLs still resolve in production builds.
+      // public/assets/aistudio holds design references. They stay in the repo but are not part of the game.
       {
-        name: 'copy-unbundled-src-assets',
+        name: 'leave-out-design-references',
         apply: 'build',
-        closeBundle(error?: Error): void {
-          if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
-          const distAssets = path.resolve(distDir, 'src/assets');
-          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
-          }
+        enforce: 'pre',
+        writeBundle(): void {
+          fs.rmSync(path.resolve(__dirname, 'dist/assets/aistudio'), { recursive: true, force: true });
         },
       },
     ],
