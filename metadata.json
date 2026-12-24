@@ -1,0 +1,6 @@
+{
+  "name": "Rescue 1122: Rush Hour",
+  "description": "A top-down 2D arcade emergency driving game across Islamabad, Lahore, and Karachi. Race traffic with your interactive siren, protect patient vitals, and upgrade your ambulance between rescues.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
