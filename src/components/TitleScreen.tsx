@@ -1,13 +1,15 @@
-import { Building2, Play, Star } from 'lucide-react';
+import { Building2, Play, Star, Video } from 'lucide-react';
 import { useState } from 'react';
-import { getHospitalsForCity, LEVELS, VEHICLE_MODE_LABELS } from '../game/config';
-import { CityId, HospitalInfo } from '../game/types';
+import { getHospitalsForCity, LEVELS } from '../game/config';
+import { CameraView, CityId, HospitalInfo } from '../game/types';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TitleScreenProps {
   bestScore: number;
   selectedCity: CityId;
   selectedHospital: HospitalInfo;
+  cameraView: CameraView;
+  onSetCameraView: (view: CameraView) => void;
   onPreviewCity: (cityId: CityId) => void;
   onSelectHospital: (cityId: CityId, hospitalId: string) => void;
   onStart: (levelIndex: number, hospitalId?: string) => void;
@@ -15,14 +17,16 @@ interface TitleScreenProps {
 
 const CITY_TABS: Array<{ id: CityId; label: string; sub: string; defaultLevelIdx: number }> = [
   { id: 'islamabad', label: 'Islamabad', sub: 'Van · Chopper · Drone', defaultLevelIdx: 0 },
-  { id: 'lahore', label: 'Lahore', sub: 'Rescue 1122 · Canal', defaultLevelIdx: 3 },
-  { id: 'karachi', label: 'Karachi', sub: 'KMC 50% · Edhi 115', defaultLevelIdx: 6 },
+  { id: 'lahore', label: 'Lahore', sub: '4 Levels · 1122 Clean', defaultLevelIdx: 3 },
+  { id: 'karachi', label: 'Karachi', sub: 'KMC · Drone · Edhi 115', defaultLevelIdx: 7 },
 ];
 
 export function TitleScreen({
   bestScore,
   selectedCity,
   selectedHospital,
+  cameraView,
+  onSetCameraView,
   onPreviewCity,
   onSelectHospital,
   onStart,
@@ -133,7 +137,7 @@ export function TitleScreen({
         <div className="flex flex-wrap gap-1.5 mb-3">
           {cityLevels.map((lvl) => {
             const active = activeLevel.index === lvl.index;
-            const shortLabel =
+            const baseLabel =
               lvl.vehicleMode === 'ambulance_1122'
                 ? '1122 Van'
                 : lvl.vehicleMode === 'helicopter_1122'
@@ -141,6 +145,7 @@ export function TitleScreen({
                   : lvl.vehicleMode === 'drone_1122'
                     ? '1122 Drone'
                     : 'Edhi 115 Turbo';
+            const shortLabel = lvl.hasPoliticalBlockade ? `${baseLabel} · Rally` : baseLabel;
             return (
               <button
                 key={lvl.index}
@@ -181,8 +186,8 @@ export function TitleScreen({
           </div>
         </button>
 
-        {/* Primary Play CTA */}
-        <div className="flex items-center gap-3">
+        {/* Primary Play CTA + Camera View Selector */}
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             data-start="true"
@@ -192,11 +197,37 @@ export function TitleScreen({
             <Play className="w-6 h-6 fill-current" />
             Start Dispatch
           </button>
+
+          <div className="inline-flex rounded-lg border border-white/15 bg-slate-950/80 p-1">
+            <button
+              type="button"
+              onClick={() => onSetCameraView('gta6')}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-mono font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                cameraView === 'gta6'
+                  ? 'bg-pink-600 text-white'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Video className="w-3.5 h-3.5" />
+              GTA 6
+            </button>
+            <button
+              type="button"
+              onClick={() => onSetCameraView('topdown')}
+              className={`px-3 py-2 rounded-md text-xs font-mono font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                cameraView === 'topdown'
+                  ? 'bg-white text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              Top-Down
+            </button>
+          </div>
         </div>
       </div>
 
       <div className="relative z-10 font-mono text-[11px] sm:text-xs text-slate-300 tracking-wide hud-text-shadow">
-        WASD / Arrows Drive · Space Siren · Shift Nitro · P Pause · M Mute
+        Drag Screen (Touch) / WASD / Arrows · Space Siren · Shift Nitro · V View · P Pause
       </div>
 
       {/* Hospital Directory Modal with Google Maps Ratings */}

@@ -14,10 +14,12 @@ import {
 } from './config';
 import {
   aabbOverlap,
+  advancePoliticalClearance,
   canAffordUpgrade,
   chooseYieldDirection,
   clamp,
   computeBpmFromVitals,
+  computeCollisionPenalty,
   computeImpactDamage,
   computeLevelReward,
   computeNearMissReward,
@@ -25,14 +27,24 @@ import {
   computeStreakMultiplier,
   computeVitalDrain,
   getDerivedStats,
+  getRickshawBehaviorMultiplier,
   getSteeringGrip,
+  getTrafficAccidentRate,
   getUpgradeCost,
   isAerialMode,
   isInsideSirenCone,
   isKmcConstructionZone,
   isNearMiss,
+  shouldAllowFancyBus,
+  shouldAllowTrafficAccidents,
+  shouldShowOrangeTrain,
+  shouldShowQuaidPark,
+  shouldTriggerPoliticalBlockade,
+  toggleCameraView,
 } from './rules';
+import { getGta6RoadBottomHalfW, renderGta6Scene } from './gta6Renderer';
 import {
+  CameraView,
   CityConfig,
   CityId,
   GamePhase,
@@ -127,6 +139,7 @@ export class RescueGameEngine {
   private hospital: HospitalInfo = getHospitalById('isb_pims', 'islamabad');
   private selectedHospitalOverrides: Partial<Record<CityId, string>> = {};
   private vehicleMode: VehicleMode = 'ambulance_1122';
+  private cameraView: CameraView = 'gta6';
 
   private cash = 0;
   private score = 0;
@@ -152,8 +165,15 @@ export class RescueGameEngine {
   private nextEntityId = 1;
   private roadblockCooldown = 0;
   private kmcCooldown = 0;
+  private accidentCooldown = 0;
   private smogOffset = 0;
   private hornCooldown = 0;
+
+  private politicalTriggered = false;
+  private politicalActive = false;
+  private politicalClearProgress = 0;
+  private politicalBarricadeY = -300;
+  private politicalClearedExitTimer = 0;
 
   private player: PlayerState = this.createInitialPlayer();
   private vehicles: TrafficVehicle[] = [];
@@ -172,9 +192,13 @@ export class RescueGameEngine {
     lahore: { left: null, right: null, leftLoaded: false, rightLoaded: false },
     karachi: { left: null, right: null, leftLoaded: false, rightLoaded: false },
   };
+  private quaidParkImg: HTMLImageElement | null = null;
+  private quaidParkLoaded = false;
 
   private keys = new Set<string>();
   private touchState = { left: false, right: false, up: false, down: false, nitro: false };
+  private touchDragActive = false;
+  private touchDragTargetX: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(
@@ -195,6 +219,14 @@ export class RescueGameEngine {
     this.bestScore = saved.bestScore;
     this.highestLevel = saved.highestLevel;
     this.audio = new RescueAudio(saved.muted);
+    if (typeof window !== 'undefined') {
+      const vp = new URLSearchParams(window.location.search).get('view');
+      if (vp === 'topdown' || vp === 'gta6') {
+        this.cameraView = vp;
+      } else if (saved.cameraView === 'topdown' || saved.cameraView === 'gta6') {
+        this.cameraView = saved.cameraView;
+      }
+    }
 
     for (let i = 0; i < MAX_PARTICLES; i++) {
       this.particles.push({
@@ -247,6 +279,13 @@ export class RescueGameEngine {
       rightImg.src = cfg.roadsideRightSrc;
       this.roadsideCache[cid].right = rightImg;
     });
+
+    const qpImg = new Image();
+    qpImg.onload = () => {
+      this.quaidParkLoaded = true;
+    };
+    qpImg.src = '/assets/landmarks/mazar_quaid.jpg';
+    this.quaidParkImg = qpImg;
   }
 
   private createInitialPlayer(): PlayerState {
@@ -267,21 +306,26 @@ export class RescueGameEngine {
       dirtTimer: 0,
       skidIntensity: 0,
       driftActive: false,
+      chassisDamage: 0,
     };
   }
 
   private loadProgress(): SavedProgress {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return { bestScore: 0, highestLevel: 1, muted: false };
+      if (!raw) return { bestScore: 0, highestLevel: 1, muted: false, cameraView: 'gta6' };
       const parsed = JSON.parse(raw) as Partial<SavedProgress>;
       return {
         bestScore: typeof parsed.bestScore === 'number' ? parsed.bestScore : 0,
         highestLevel: typeof parsed.highestLevel === 'number' ? Math.max(1, parsed.highestLevel) : 1,
         muted: Boolean(parsed.muted),
+        cameraView:
+          parsed.cameraView === 'topdown' || parsed.cameraView === 'gta6'
+            ? parsed.cameraView
+            : 'gta6',
       };
     } catch {
-      return { bestScore: 0, highestLevel: 1, muted: false };
+      return { bestScore: 0, highestLevel: 1, muted: false, cameraView: 'gta6' };
     }
   }
 
@@ -291,6 +335,7 @@ export class RescueGameEngine {
         bestScore: this.bestScore,
         highestLevel: this.highestLevel,
         muted: this.audio.isMuted(),
+        cameraView: this.cameraView,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -313,12 +358,41 @@ export class RescueGameEngine {
     window.addEventListener('blur', this.handleFocusLoss);
     document.addEventListener('visibilitychange', this.handleFocusLoss);
 
+    this.canvas.addEventListener('pointerdown', this.handleCanvasPointerDown);
+    this.canvas.addEventListener('pointermove', this.handleCanvasPointerMove);
+    this.canvas.addEventListener('pointerup', this.handleCanvasPointerUp);
+    this.canvas.addEventListener('pointercancel', this.handleCanvasPointerUp);
+
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     if (this.canvas.parentElement) {
       this.resizeObserver.observe(this.canvas.parentElement);
     }
     window.addEventListener('resize', this.handleResize);
   }
+
+  private handleCanvasPointerDown = (e: PointerEvent): void => {
+    if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
+    if (this.phase !== 'playing') return;
+    this.audio.unlock(true);
+    this.touchDragActive = true;
+    this.setTouchDragTarget(e.clientX);
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture issues
+    }
+  };
+
+  private handleCanvasPointerMove = (e: PointerEvent): void => {
+    if (!this.touchDragActive) return;
+    if (this.phase !== 'playing') return;
+    this.setTouchDragTarget(e.clientX);
+  };
+
+  private handleCanvasPointerUp = (): void => {
+    this.touchDragActive = false;
+    this.touchDragTargetX = null;
+  };
 
   private handleResize = (): void => {
     const parent = this.canvas.parentElement;
@@ -338,8 +412,8 @@ export class RescueGameEngine {
   private handleFocusLoss = (): void => {
     this.keys.clear();
     this.touchState = { left: false, right: false, up: false, down: false, nitro: false };
-    // Leaving the app or tab must stop the siren and the patient's vital drain.
-    if (document.hidden && this.phase === 'playing') this.togglePause();
+    this.touchDragActive = false;
+    this.touchDragTargetX = null;
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
@@ -370,6 +444,11 @@ export class RescueGameEngine {
 
     if (code === 'KeyM') {
       this.toggleMute();
+      return;
+    }
+
+    if (code === 'KeyV') {
+      this.toggleCameraView();
       return;
     }
 
@@ -471,6 +550,12 @@ export class RescueGameEngine {
     this.hazardTimer = 1.4;
     this.roadblockCooldown = 4.5;
     this.kmcCooldown = 0;
+    this.accidentCooldown = 7.5;
+    this.politicalTriggered = false;
+    this.politicalActive = false;
+    this.politicalClearProgress = 0;
+    this.politicalBarricadeY = -300;
+    this.politicalClearedExitTimer = 0;
 
     this.vehicles = [];
     this.hazards = [];
@@ -481,6 +566,8 @@ export class RescueGameEngine {
     this.player.sirenOn = true;
     this.keys.clear();
     this.touchState = { left: false, right: false, up: false, down: false, nitro: false };
+    this.touchDragActive = false;
+    this.touchDragTargetX = null;
 
     this.seedInitialLevelTraffic();
 
@@ -555,6 +642,19 @@ export class RescueGameEngine {
     this.pushHudSnapshot();
   }
 
+  public toggleCameraView(): void {
+    this.cameraView = toggleCameraView(this.cameraView);
+    this.saveProgress();
+    this.pushHudSnapshot();
+  }
+
+  public setCameraView(view: CameraView): void {
+    if (this.cameraView === view) return;
+    this.cameraView = view;
+    this.saveProgress();
+    this.pushHudSnapshot();
+  }
+
   public buyUpgrade(id: UpgradeId): boolean {
     this.audio.unlock(true);
     if (!canAffordUpgrade(this.cash, id, this.upgrades)) return false;
@@ -571,6 +671,24 @@ export class RescueGameEngine {
     this.touchState = { ...this.touchState, ...partial };
   }
 
+  public setTouchDragTarget(clientX: number | null): void {
+    if (clientX === null) {
+      this.touchDragTargetX = null;
+      return;
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    const localX = clientX - rect.left;
+    const roadHalf = this.getRoadHalfWidth();
+    const limitX = roadHalf - PLAYER_WIDTH / 2 - ROAD_EDGE_MARGIN * 0.35;
+    if (this.cameraView === 'gta6') {
+      const roadBottomHalfW = this.getGta6RoadBottomHalfW();
+      const norm = clamp((localX - this.width / 2) / Math.max(80, roadBottomHalfW * 0.92), -1, 1);
+      this.touchDragTargetX = clamp(norm * limitX, -limitX, limitX);
+      return;
+    }
+    this.touchDragTargetX = clamp(localX - this.getRoadCenter(), -limitX, limitX);
+  }
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
@@ -578,6 +696,10 @@ export class RescueGameEngine {
     window.removeEventListener('keyup', this.handleKeyUp);
     window.removeEventListener('blur', this.handleFocusLoss);
     document.removeEventListener('visibilitychange', this.handleFocusLoss);
+    this.canvas.removeEventListener('pointerdown', this.handleCanvasPointerDown);
+    this.canvas.removeEventListener('pointermove', this.handleCanvasPointerMove);
+    this.canvas.removeEventListener('pointerup', this.handleCanvasPointerUp);
+    this.canvas.removeEventListener('pointercancel', this.handleCanvasPointerUp);
     window.removeEventListener('resize', this.handleResize);
     this.resizeObserver?.disconnect();
     this.audio.dispose();
@@ -622,14 +744,15 @@ export class RescueGameEngine {
   private seedAmbientTraffic(): void {
     this.vehicles = [];
     const lanes = this.city.lanes;
+    const pool: VehicleKind[] = shouldAllowFancyBus(this.city.id)
+      ? ['bus', 'rickshaw', 'taxi', 'uber', 'motorcycle', 'sedan']
+      : this.city.id === 'lahore'
+        ? ['uber', 'taxi', 'qingqi', 'rickshaw', 'motorcycle', 'sedan']
+        : ['uber', 'taxi', 'sedan', 'motorcycle', 'vip_escort', 'sedan'];
     for (let i = 0; i < 6; i++) {
       const lane = i % lanes;
       if (lane === Math.min(lanes - 1, 2)) continue;
-      this.spawnSpecificVehicle(
-        i % 3 === 0 ? 'motorcycle' : i % 4 === 0 ? 'rickshaw' : 'sedan',
-        lane,
-        80 + i * 115
-      );
+      this.spawnSpecificVehicle(pool[i % pool.length], lane, 80 + i * 118);
     }
   }
 
@@ -640,7 +763,7 @@ export class RescueGameEngine {
       let lane = i % lanes;
       if (lane === safeLane) lane = (lane + 1) % lanes;
       this.spawnSpecificVehicle(
-        i === 0 ? 'sedan' : i === 1 ? 'motorcycle' : 'sedan',
+        i === 0 ? 'taxi' : i === 1 ? 'motorcycle' : 'uber',
         lane,
         140 - i * 160
       );
@@ -650,22 +773,29 @@ export class RescueGameEngine {
   private pickVehicleKind(): VehicleKind {
     const r = Math.random();
     if (this.city.id === 'islamabad') {
-      if (r < 0.58) return 'sedan';
-      if (r < 0.78) return 'motorcycle';
-      if (r < 0.9) return 'vip_escort';
+      if (r < 0.28) return 'sedan';
+      if (r < 0.48) return 'uber';
+      if (r < 0.62) return 'taxi';
+      if (r < 0.8) return 'motorcycle';
+      if (r < 0.92) return 'vip_escort';
       return 'rickshaw';
     }
     if (this.city.id === 'lahore') {
-      if (r < 0.34) return 'motorcycle';
-      if (r < 0.58) return 'qingqi';
-      if (r < 0.78) return 'rickshaw';
-      if (r < 0.93) return 'sedan';
-      return 'bus';
+      // No fancy buses in Lahore; lively mix of bikes, qingqi, rickshaws, taxis, Ubers & private cars
+      if (r < 0.24) return 'motorcycle';
+      if (r < 0.42) return 'qingqi';
+      if (r < 0.59) return 'rickshaw';
+      if (r < 0.72) return 'taxi';
+      if (r < 0.86) return 'uber';
+      return 'sedan';
     }
-    if (r < 0.28) return 'bus';
-    if (r < 0.54) return 'rickshaw';
-    if (r < 0.72) return 'motorcycle';
-    if (r < 0.88) return 'sedan';
+    // Karachi ONLY: Fancy decorated truck-art buses on the road!
+    if (shouldAllowFancyBus(this.city.id) && r < 0.24) return 'bus';
+    if (r < 0.42) return 'rickshaw';
+    if (r < 0.56) return 'taxi';
+    if (r < 0.68) return 'uber';
+    if (r < 0.81) return 'motorcycle';
+    if (r < 0.92) return 'sedan';
     return 'qingqi';
   }
 
@@ -677,8 +807,12 @@ export class RescueGameEngine {
     const color = spec.colors[Math.floor(Math.random() * spec.colors.length)];
     const accents = ['#facc15', '#ec4899', '#10b981', '#38bdf8', '#fb923c'];
     const accentColor = accents[Math.floor(Math.random() * accents.length)];
-    const isStubborn = Math.random() < spec.stubbornness;
-    const reactionDelay = spec.baseReactionDelay * (isStubborn ? 1.55 : 0.85);
+    const isRickshaw = kind === 'rickshaw' || kind === 'qingqi';
+    const rickMult = isRickshaw ? getRickshawBehaviorMultiplier(this.city.id) : null;
+    const isStubborn = Math.random() < spec.stubbornness * (rickMult?.stubbornnessMult ?? 1);
+    const reactionDelay =
+      spec.baseReactionDelay * (isStubborn ? 1.55 : 0.85) * (rickMult?.reactionDelayMult ?? 1);
+    const cutBase = (2 + Math.random() * 3.5) * (rickMult?.cutIntervalMult ?? 1);
 
     this.vehicles.push({
       id: this.nextEntityId++,
@@ -703,7 +837,7 @@ export class RescueGameEngine {
       collidedCooldown: 0,
       hitFlash: 0,
       weavePhase: Math.random() * Math.PI * 2,
-      cutTimer: 2 + Math.random() * 3.5,
+      cutTimer: cutBase,
       cutDir: 0,
     });
   }
@@ -796,6 +930,36 @@ export class RescueGameEngine {
       });
       this.roadblockCooldown = 8.5;
       return;
+    }
+
+    // Later stages (Lv 4+): periodic multi-car traffic accidents partially blocking a lane
+    if (
+      shouldAllowTrafficAccidents(this.level.number) &&
+      this.accidentCooldown <= 0 &&
+      Math.random() < getTrafficAccidentRate(this.level.number)
+    ) {
+      const lanes = this.city.lanes;
+      const lane = clamp(
+        Math.floor(Math.random() * lanes),
+        0,
+        lanes - 1
+      );
+      const ax = this.laneCenterX(lane);
+      const activeWrecks = this.hazards.filter((h) => h.kind === 'traffic_wreck').length;
+      if (activeWrecks < 2) {
+        this.hazards.push({
+          id: this.nextEntityId++,
+          kind: 'traffic_wreck',
+          x: ax,
+          y: -120,
+          width: Math.min(this.getLaneWidth() * 1.18, 92),
+          height: 92,
+          triggered: false,
+          label: 'ACCIDENT',
+        });
+        this.accidentCooldown = Math.max(7.5, 14 - this.level.number * 0.55);
+        return;
+      }
     }
 
     const r2 = Math.random();
@@ -938,6 +1102,7 @@ export class RescueGameEngine {
     this.elapsedSec += dt;
     this.roadblockCooldown = Math.max(0, this.roadblockCooldown - dt);
     this.kmcCooldown = Math.max(0, this.kmcCooldown - dt);
+    this.accidentCooldown = Math.max(0, this.accidentCooldown - dt);
     this.player.invulnTimer = Math.max(0, this.player.invulnTimer - dt);
     this.player.hitFlash = Math.max(0, this.player.hitFlash - dt * 8);
     this.player.puddleTimer = Math.max(0, this.player.puddleTimer - dt);
@@ -950,40 +1115,114 @@ export class RescueGameEngine {
     const wantNitro =
       this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchState.nitro;
 
-    if (wantNitro && this.player.nitro > 4) {
-      this.player.nitroActive = true;
-      this.player.nitro = Math.max(0, this.player.nitro - (this.vehicleMode === 'edhi_turbo' ? 28 : 38) * dt);
-    } else {
-      this.player.nitroActive = false;
-      this.player.nitro = Math.min(MAX_NITRO, this.player.nitro + stats.nitroRechargePerSec * dt);
+    // Check trigger for hard-level political convoy / rally blockade near hospital
+    const preDistanceMeters = this.distancePx / PIXELS_PER_METER;
+    const preRemainingMeters = this.level.distanceMeters - preDistanceMeters;
+    if (
+      !aerial &&
+      shouldTriggerPoliticalBlockade(
+        preRemainingMeters,
+        Boolean(this.level.hasPoliticalBlockade),
+        this.politicalTriggered
+      )
+    ) {
+      this.politicalTriggered = true;
+      this.politicalActive = true;
+      this.politicalClearProgress = 0;
+      this.politicalBarricadeY = this.player.y - 165;
+      this.audio.playHorn();
+      this.trauma = Math.min(1, this.trauma + 0.45);
+      this.spawnPopup(
+        this.getRoadCenter() + this.player.x,
+        this.player.y - 78,
+        'POLITICAL RALLY! ROAD CLOSED!',
+        '#fbbf24'
+      );
+      this.pushHudSnapshot();
     }
 
-    const dirtDrag = !aerial && this.player.dirtTimer > 0 ? 0.8 : 1;
-    const targetCruise = (this.player.nitroActive
-      ? stats.topSpeed + stats.nitroBoostSpeed
-      : throttle
-        ? stats.topSpeed
-        : brake
-          ? 165
-          : stats.topSpeed * 0.72) * dirtDrag;
-
-    const accelRate = this.player.nitroActive ? stats.accel * 1.9 : brake ? stats.accel * 1.6 : stats.accel;
-    if (this.player.speed < targetCruise) {
-      this.player.speed = Math.min(targetCruise, this.player.speed + accelRate * dt);
+    if (this.politicalActive) {
+      // Road is completely closed — traffic and ambulance stop completely!
+      this.player.nitroActive = false;
+      this.player.speed = Math.max(0, this.player.speed - 720 * dt);
+      this.politicalClearProgress = advancePoliticalClearance(
+        this.politicalClearProgress,
+        this.player.sirenOn,
+        this.upgrades.siren,
+        dt
+      );
+      if (this.politicalClearProgress >= 100) {
+        this.politicalActive = false;
+        this.politicalClearedExitTimer = 1.6;
+        this.player.speed = 240;
+        this.audio.playHorn();
+        this.spawnBurst(this.getRoadCenter(), this.politicalBarricadeY, 18, '#34d399', 180);
+        this.spawnPopup(
+          this.getRoadCenter() + this.player.x,
+          this.player.y - 78,
+          'Shoulder Open! GO GO GO!',
+          '#34d399'
+        );
+        this.pushHudSnapshot();
+      }
     } else {
-      this.player.speed = Math.max(targetCruise, this.player.speed - accelRate * 0.9 * dt);
+      if (this.politicalClearedExitTimer > 0) {
+        this.politicalClearedExitTimer = Math.max(0, this.politicalClearedExitTimer - dt);
+      }
+
+      if (wantNitro && this.player.nitro > 4) {
+        this.player.nitroActive = true;
+        this.player.nitro = Math.max(0, this.player.nitro - (this.vehicleMode === 'edhi_turbo' ? 28 : 38) * dt);
+      } else {
+        this.player.nitroActive = false;
+        this.player.nitro = Math.min(MAX_NITRO, this.player.nitro + stats.nitroRechargePerSec * dt);
+      }
+
+      const dirtDrag = !aerial && this.player.dirtTimer > 0 ? 0.8 : 1;
+      const targetCruise = (this.player.nitroActive
+        ? stats.topSpeed + stats.nitroBoostSpeed
+        : throttle
+          ? stats.topSpeed
+          : brake
+            ? 165
+            : stats.topSpeed * 0.72) * dirtDrag;
+
+      const accelRate = this.player.nitroActive ? stats.accel * 1.9 : brake ? stats.accel * 1.6 : stats.accel;
+      if (this.player.speed < targetCruise) {
+        this.player.speed = Math.min(targetCruise, this.player.speed + accelRate * dt);
+      } else {
+        this.player.speed = Math.max(targetCruise, this.player.speed - accelRate * 0.9 * dt);
+      }
     }
 
     const grip = aerial ? 1.05 : getSteeringGrip(this.player.puddleTimer > 0, this.player.dirtTimer > 0);
-    const steerDir = (steerRight ? 1 : 0) - (steerLeft ? 1 : 0);
     const maxLatSpeed = (355 + this.upgrades.engine * 14) * stats.lateralSpeedMult;
-    const targetVx = steerDir * maxLatSpeed * (this.player.puddleTimer > 0 && !aerial ? 1.18 : 1);
-    const blend = Math.min(1, dt * (steerDir !== 0 ? 12.5 : 10.5) * grip);
+    let targetVx = 0;
+    let activeSteer = false;
+
+    if (this.politicalActive) {
+      // Locked in bumper-to-bumper jam with slight wheel wiggle
+      const steerDir = (steerRight ? 1 : 0) - (steerLeft ? 1 : 0);
+      targetVx = steerDir * 42;
+      activeSteer = steerDir !== 0;
+    } else if (this.touchDragTargetX !== null) {
+      // Direct touch-screen drag steering toward finger position
+      const dx = this.touchDragTargetX - this.player.x;
+      targetVx = clamp(dx * 9.5, -maxLatSpeed * 1.25, maxLatSpeed * 1.25);
+      activeSteer = Math.abs(dx) > 4;
+    } else {
+      const steerDir = (steerRight ? 1 : 0) - (steerLeft ? 1 : 0);
+      targetVx = steerDir * maxLatSpeed * (this.player.puddleTimer > 0 && !aerial ? 1.18 : 1);
+      activeSteer = steerDir !== 0;
+    }
+
+    const blend = Math.min(1, dt * (activeSteer ? 13.5 : 10.5) * grip);
     this.player.vx += (targetVx - this.player.vx) * blend;
     this.player.x += this.player.vx * dt;
 
     // Fast & Furious Edhi Turbo drift detection
     this.player.driftActive =
+      !this.politicalActive &&
       this.vehicleMode === 'edhi_turbo' &&
       Math.abs(this.player.vx) > 220 &&
       this.player.speed > 420;
@@ -1056,8 +1295,12 @@ export class RescueGameEngine {
       this.addSkid(px + 13, this.player.y + PLAYER_HEIGHT / 2 - 6, alpha);
     }
 
-    // Passive vital drain
-    const drain = computeVitalDrain(this.level.baseDrainPerSec, this.upgrades, dt);
+    // Passive vital drain (slightly slowed while gridlocked at rally blockade)
+    const drain = computeVitalDrain(
+      this.politicalActive ? this.level.baseDrainPerSec * 0.65 : this.level.baseDrainPerSec,
+      this.upgrades,
+      dt
+    );
     this.player.vitals = Math.max(0, this.player.vitals - drain);
     if (this.player.vitalsTrail > this.player.vitals) {
       this.player.vitalsTrail = Math.max(
@@ -1081,10 +1324,10 @@ export class RescueGameEngine {
       }
     }
 
-    // Spawn traffic & hazards until near hospital courtyard
+    // Spawn traffic & hazards until near hospital exit (and pause while jammed by rally)
     const distanceMeters = this.distancePx / PIXELS_PER_METER;
     const remainingMeters = this.level.distanceMeters - distanceMeters;
-    if (remainingMeters > 165) {
+    if (!this.politicalActive && remainingMeters > 165) {
       this.spawnTimer -= dt;
       if (this.spawnTimer <= 0) {
         this.trySpawnTraffic();
@@ -1098,6 +1341,23 @@ export class RescueGameEngine {
           this.hazardTimer = Math.max(1.0, (2.4 / Math.max(0.3, this.level.hazardRate)) * (0.7 + Math.random() * 0.5));
         }
       }
+    }
+
+    if (this.politicalClearedExitTimer > 0) {
+      this.politicalBarricadeY += worldStep;
+    }
+
+    if (this.player.chassisDamage >= 25 && !aerial && Math.random() < (this.player.chassisDamage > 60 ? 0.55 : 0.26)) {
+      const px = this.getRoadCenter() + this.player.x;
+      this.spawnParticle(
+        px + (Math.random() - 0.5) * 14,
+        this.player.y - PLAYER_HEIGHT / 2 + 12,
+        (Math.random() - 0.5) * 28,
+        -25 - Math.random() * 25,
+        4 + Math.random() * 4,
+        this.player.chassisDamage > 60 ? 'rgba(55, 65, 81, 0.72)' : 'rgba(203, 213, 225, 0.58)',
+        0.55
+      );
     }
 
     this.updateTraffic(dt, stats, aerial);
@@ -1140,13 +1400,9 @@ export class RescueGameEngine {
       const lanes = this.city.lanes;
       const lane = Math.floor(Math.random() * lanes);
       if (lane !== Math.min(lanes - 1, 2)) {
-        this.spawnSpecificVehicle(
-          Math.random() < 0.3 ? 'motorcycle' : Math.random() < 0.5 ? 'rickshaw' : 'sedan',
-          lane,
-          -95
-        );
+        this.spawnSpecificVehicle(this.pickVehicleKind(), lane, -145);
       }
-      this.spawnTimer = 1.1;
+      this.spawnTimer = 1.05;
     }
 
     for (let i = this.vehicles.length - 1; i >= 0; i--) {
@@ -1177,6 +1433,15 @@ export class RescueGameEngine {
 
       v.collidedCooldown = Math.max(0, v.collidedCooldown - dt);
       v.hitFlash = Math.max(0, v.hitFlash - dt * 8);
+
+      if (this.politicalActive) {
+        // Freeze traffic bumper-to-bumper with red brake lights during rally blockade
+        v.braking = true;
+        v.speed = Math.max(0, v.speed - 450 * dt);
+        v.y += (this.player.speed - v.speed) * dt;
+        continue;
+      }
+
       v.y += (this.player.speed - v.speed) * dt;
 
       if (!aerial && this.player.sirenOn) {
@@ -1207,11 +1472,15 @@ export class RescueGameEngine {
         v.sirenExposure = Math.max(0, v.sirenExposure - dt * 0.35);
       }
 
+      const isRickshaw = v.kind === 'rickshaw' || v.kind === 'qingqi';
+      const rickMult = isRickshaw ? getRickshawBehaviorMultiplier(this.city.id) : null;
+
       if (v.yielding && v.yieldDir !== 0) {
         const edgeX = v.yieldDir * (roadHalf - v.width / 2 - 14);
         const dx = edgeX - v.x;
         if (Math.abs(dx) > 4) {
-          const pull = spec.pullSpeed * (1 + this.upgrades.siren * 0.14);
+          const pull =
+            spec.pullSpeed * (1 + this.upgrades.siren * 0.14) * (rickMult?.pullSpeedMult ?? 1);
           v.vx = clamp(dx * 3.5, -pull, pull);
         } else {
           v.vx *= 0.85;
@@ -1220,15 +1489,35 @@ export class RescueGameEngine {
         v.weavePhase += dt * spec.weaveFreq;
         const laneTarget = this.laneCenterX(v.lane) + Math.sin(v.weavePhase) * spec.weaveAmp;
         v.vx = (laneTarget - v.x) * 4.5;
-      } else if (v.kind === 'rickshaw' && !v.yielding) {
+      } else if (isRickshaw && !v.yielding) {
         v.cutTimer -= dt;
+        const cutMult = rickMult?.cutIntervalMult ?? 1;
+        const weaveMult = rickMult?.weaveAmpMult ?? 1;
         if (v.cutTimer <= 0 && v.y > 40 && v.y < this.player.y - 110) {
           v.lane = clamp(v.lane + (Math.random() < 0.5 ? -1 : 1), 0, this.city.lanes - 1);
-          v.cutTimer = 2.8 + Math.random() * 2.5;
+          v.cutTimer = (2.8 + Math.random() * 2.5) * cutMult;
         }
-        v.vx = clamp((this.laneCenterX(v.lane) - v.x) * 2.8, -110, 110);
+        v.weavePhase += dt * spec.weaveFreq;
+        const weaveOffset = Math.sin(v.weavePhase) * spec.weaveAmp * weaveMult;
+        const maxLat = 110 * (this.city.id === 'lahore' ? 0.8 : 1);
+        v.vx = clamp((this.laneCenterX(v.lane) + weaveOffset - v.x) * 2.8, -maxLat, maxLat);
       } else {
         v.vx *= 0.9;
+      }
+
+      // AI traffic brakes and swerves around active traffic_wreck accidents ahead
+      if (!aerial && !v.yielding) {
+        for (const hz of this.hazards) {
+          if (hz.kind !== 'traffic_wreck') continue;
+          const dy = hz.y - v.y;
+          if (dy > -160 && dy < -20 && Math.abs(v.x - hz.x) < hz.width * 0.72) {
+            v.braking = true;
+            v.speed = Math.max(40, v.speed - 190 * dt);
+            const steerAway = hz.x <= 0 ? 1 : -1;
+            const nextLane = clamp(v.lane + steerAway, 0, this.city.lanes - 1);
+            v.vx = clamp((this.laneCenterX(nextLane) - v.x) * 3.2, -130, 130);
+          }
+        }
       }
 
       v.x = clamp(v.x + v.vx * dt, -roadHalf + v.width / 2 + 8, roadHalf - v.width / 2 - 8);
@@ -1239,6 +1528,43 @@ export class RescueGameEngine {
           const distY = Math.abs(v.y - o.y);
           const minY = (v.height + o.height) * 0.55 + 14;
           if (distY < minY) {
+            // Live traffic-vs-traffic collision accident in later stages (Lv 4+)!
+            const activeWrecks = this.hazards.filter((h) => h.kind === 'traffic_wreck').length;
+            const inFrontZone = v.y > 40 && v.y < this.player.y - 165 && o.y > 40;
+            const speedGap = Math.abs(v.speed - o.speed);
+            if (
+              !aerial &&
+              shouldAllowTrafficAccidents(this.level.number) &&
+              this.accidentCooldown <= 0 &&
+              activeWrecks < 2 &&
+              inFrontZone &&
+              speedGap > 38 &&
+              Math.random() < getTrafficAccidentRate(this.level.number) * 0.65
+            ) {
+              const wreckX = (v.x + o.x) * 0.5;
+              const wreckY = (v.y + o.y) * 0.5;
+              this.hazards.push({
+                id: this.nextEntityId++,
+                kind: 'traffic_wreck',
+                x: clamp(wreckX, -roadHalf + 48, roadHalf - 48),
+                y: wreckY,
+                width: Math.min(this.getLaneWidth() * 1.18, 92),
+                height: 92,
+                triggered: false,
+                label: 'ACCIDENT',
+              });
+              this.spawnBurst(roadCenter + wreckX, wreckY, 16, '#fbbf24', 190);
+              this.spawnPopup(roadCenter + wreckX, wreckY - 46, 'Traffic Accident Ahead!', '#fbbf24');
+              this.accidentCooldown = Math.max(8, 14 - this.level.number * 0.5);
+              if (this.hornCooldown <= 0) {
+                this.audio.playCrash(0.55);
+                this.hornCooldown = 1.0;
+              }
+              this.vehicles.splice(i, 1);
+              this.vehicles.splice(j, 1);
+              i--;
+              break;
+            }
             if (v.y < o.y) {
               o.speed = Math.min(o.speed, v.speed * 0.96);
               o.y += (minY - distY) * 0.25;
@@ -1343,6 +1669,12 @@ export class RescueGameEngine {
           this.audio.playPothole();
           this.player.speed = Math.max(200, this.player.speed * 0.86);
           this.spawnBurst(roadCenter + this.player.x, this.player.y + 12, 10, '#94a3b8', 130);
+        } else if (h.kind === 'traffic_wreck' && !h.triggered) {
+          h.triggered = true;
+          this.applyDamage(20, false, 'Accident Wreck!');
+          this.hitstopTimer = 0.055;
+          this.player.speed = Math.max(150, this.player.speed * 0.58);
+          this.spawnBurst(roadCenter + h.x, h.y, 20, '#f97316', 220);
         } else if (h.kind === 'roadblock' && !h.triggered) {
           h.triggered = true;
           this.applyDamage(19, false, 'VIP Barrier!');
@@ -1361,7 +1693,14 @@ export class RescueGameEngine {
   private applyDamage(rawDamage: number, isHazardBump: boolean, reason: string): void {
     if (this.player.invulnTimer > 0 && !isHazardBump) return;
     const dmg = computeImpactDamage(rawDamage, this.upgrades, isHazardBump);
+    const penalty = computeCollisionPenalty(rawDamage, this.cash, isHazardBump);
+    this.cash = penalty.nextCash;
     this.player.vitals = Math.max(0, this.player.vitals - dmg);
+    this.player.chassisDamage = clamp(
+      this.player.chassisDamage + (isHazardBump ? 10 : rawDamage >= 20 ? 24 : 16),
+      0,
+      100
+    );
     this.player.hitFlash = 1;
     if (!isHazardBump) {
       this.player.invulnTimer = 0.5;
@@ -1372,7 +1711,13 @@ export class RescueGameEngine {
     } else {
       this.trauma = Math.min(1, this.trauma + 0.36);
     }
-    this.spawnPopup(this.getRoadCenter() + this.player.x, this.player.y - 52, `-${dmg}% ${reason}`, '#f87171');
+    this.spawnPopup(
+      this.getRoadCenter() + this.player.x,
+      this.player.y - 54,
+      `-$${penalty.cashPenalty} · -${dmg}% ${reason}`,
+      '#f87171'
+    );
+    this.pushHudSnapshot();
   }
 
   private updateParticles(dt: number, scrollStep: number): void {
@@ -1529,6 +1874,10 @@ export class RescueGameEngine {
       puddleSlip: this.player.puddleTimer > 0,
       dirtBump: this.player.dirtTimer > 0,
       criticalAlert: this.player.vitals < 30 && this.phase === 'playing',
+      politicalBlockadeActive: this.politicalActive,
+      politicalClearProgress: Math.round(this.politicalClearProgress),
+      quaidParkVisible: shouldShowQuaidPark(this.city.id, this.vehicleMode),
+      cameraView: this.cameraView,
       muted: this.audio.isMuted(),
       upgrades: { ...this.upgrades },
       highestLevel: this.highestLevel,
@@ -1539,6 +1888,11 @@ export class RescueGameEngine {
   // --- Rendering ---
 
   private render(): void {
+    if (this.cameraView === 'gta6') {
+      this.renderGta6View();
+      return;
+    }
+
     const ctx = this.ctx;
     const w = this.width;
     const h = this.height;
@@ -1558,13 +1912,34 @@ export class RescueGameEngine {
     // 1. Realistic generated aerial roadside strips belonging to each city
     this.drawEnvironment(ctx, w, h, roadLeft, roadRight);
 
+    // 1b. Karachi Drone-Only Landmark: Mazar-e-Quaid / Quaid Park beside motorway
+    if (shouldShowQuaidPark(this.city.id, this.vehicleMode)) {
+      this.drawQuaidParkLandmark(ctx, w, h, roadRight);
+    }
+
+    // 1c. Lahore-Only Elevated Orange Line Metro Train passing beside motorway
+    if (shouldShowOrangeTrain(this.city.id)) {
+      this.drawLahoreOrangeTrain(ctx, w, h, roadRight);
+    }
+
     // 2. Road surface, shoulders, curbs & lane lines
     this.drawRoad(ctx, h, roadLeft, roadW);
 
-    // 3. Reference-inspired Hospital Drop-Off Courtyard & Gate near finish
+    // 3. Highway exit direction sign + off-highway Hospital / Police / Fire Complex
     const remainingPx = this.level.distanceMeters * PIXELS_PER_METER - this.distancePx;
-    if (this.phase !== 'title' && remainingPx < h + 320) {
-      this.drawHospitalCourtyard(ctx, roadLeft, roadW, this.player.y - remainingPx);
+    const remainingMeters = remainingPx / PIXELS_PER_METER;
+    if (this.phase !== 'title' && remainingPx < h + 460) {
+      this.drawHospitalCourtyard(ctx, roadLeft, roadW, this.player.y - remainingPx, remainingMeters);
+    }
+    // Exit sign 140m–260m before hospital so driver knows to pull off left
+    const exitSignPx = remainingPx - 140 * PIXELS_PER_METER;
+    if (this.phase !== 'title' && exitSignPx > -h && exitSignPx < h + 160) {
+      this.drawExitDirectionSign(ctx, roadLeft, this.player.y - exitSignPx);
+    }
+
+    // 3b. Hard-level Political Convoy / Rally Road Closure across ALL lanes
+    if (this.politicalActive || this.politicalClearedExitTimer > 0) {
+      this.drawPoliticalBlockade(ctx, roadLeft, roadW, this.politicalBarricadeY);
     }
 
     // 4. Tire skid marks
@@ -1662,6 +2037,46 @@ export class RescueGameEngine {
     ctx.restore();
   }
 
+  private getGta6RoadBottomHalfW(): number {
+    return getGta6RoadBottomHalfW(this.width, this.getRoadWidth());
+  }
+
+  private renderGta6View(): void {
+    const distanceMeters = Math.min(this.level.distanceMeters, Math.round(this.distancePx / PIXELS_PER_METER));
+    const inKmcZone =
+      this.phase === 'playing' &&
+      !isAerialMode(this.vehicleMode) &&
+      isKmcConstructionZone(distanceMeters, this.city.kmcCoverage);
+
+    renderGta6Scene({
+      ctx: this.ctx,
+      width: this.width,
+      height: this.height,
+      phase: this.phase,
+      city: this.city,
+      vehicleMode: this.vehicleMode,
+      hospital: this.hospital,
+      player: this.player,
+      vehicles: this.vehicles,
+      hazards: this.hazards,
+      scrollY: this.scrollY,
+      animTime: this.animTime,
+      trauma: this.trauma,
+      distancePx: this.distancePx,
+      targetDistanceMeters: this.level.distanceMeters,
+      worldRoadHalfW: this.getRoadHalfWidth(),
+      worldRoadW: this.getRoadWidth(),
+      lanes: this.city.lanes,
+      inKmcZone,
+      politicalActive: this.politicalActive,
+      politicalClearedExitTimer: this.politicalClearedExitTimer,
+      politicalClearProgress: this.politicalClearProgress,
+      politicalBarricadeY: this.politicalBarricadeY,
+      rain: this.rain,
+      popups: this.popups,
+    });
+  }
+
   private drawEnvironment(
     ctx: CanvasRenderingContext2D,
     w: number,
@@ -1710,10 +2125,181 @@ export class RescueGameEngine {
       ctx.fillRect(roadRight, 0, 38, h);
     }
 
-    // Subtle dark tone filter so realistic aerial buildings never overpower playable road clarity
-    ctx.fillStyle = 'rgba(10, 14, 20, 0.22)';
-    if (roadLeft > 0) ctx.fillRect(0, 0, roadLeft, h);
-    if (rightSpace > 0) ctx.fillRect(roadRight, 0, rightSpace, h);
+    // Strong visual contrast: clean bright futuristic ISB/LHR vs weathered dusty KHI
+    if (this.city.id === 'karachi') {
+      ctx.fillStyle = 'rgba(28, 22, 16, 0.34)';
+      if (roadLeft > 0) ctx.fillRect(0, 0, roadLeft, h);
+      if (rightSpace > 0) ctx.fillRect(roadRight, 0, rightSpace, h);
+    } else {
+      ctx.fillStyle = 'rgba(248, 250, 252, 0.05)';
+      if (roadLeft > 0) ctx.fillRect(0, 0, roadLeft, h);
+      if (rightSpace > 0) ctx.fillRect(roadRight, 0, rightSpace, h);
+    }
+  }
+
+  private drawQuaidParkLandmark(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    roadRight: number
+  ): void {
+    if (!this.quaidParkLoaded || !this.quaidParkImg) return;
+    const rightSpace = w - roadRight;
+    if (rightSpace < 90) return;
+
+    const size = Math.min(340, Math.max(180, rightSpace - 24));
+    const lx = roadRight + Math.max(12, (rightSpace - size) / 2);
+    const cycle = h + size + 520;
+    const rawY = ((this.scrollY * 0.58) % cycle + cycle) % cycle - size - 160;
+
+    ctx.save();
+    // Soft elevated drop shadow for drone aerial perspective
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    this.roundRect(ctx, lx + 8, rawY + 10, size, size, 12);
+    ctx.fill();
+
+    // Framed landscaped park tile
+    ctx.beginPath();
+    this.roundRect(ctx, lx, rawY, size, size, 10);
+    ctx.clip();
+    ctx.drawImage(this.quaidParkImg, lx, rawY, size, size);
+    ctx.restore();
+
+    // Crisp plaque border + Drone-only landmark label
+    ctx.save();
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
+    ctx.lineWidth = 2.5;
+    this.roundRect(ctx, lx, rawY, size, size, 10);
+    ctx.stroke();
+
+    const plaqueW = Math.min(size - 16, 212);
+    const plaqueX = lx + (size - plaqueW) / 2;
+    const plaqueY = rawY + size - 32;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+    this.roundRect(ctx, plaqueX, plaqueY, plaqueW, 24, 5);
+    ctx.fill();
+    ctx.fillStyle = '#34d399';
+    ctx.font = '800 13px "Barlow Condensed", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('MAZAR-E-QUAID · QUAID PARK', lx + size / 2, plaqueY + 17);
+    ctx.restore();
+  }
+
+  private drawExitDirectionSign(ctx: CanvasRenderingContext2D, roadLeft: number, signY: number): void {
+    // Painted left-shoulder exit direction sign pointing off the highway
+    const sw = Math.min(186, Math.max(122, roadLeft - 10));
+    const sx = Math.max(6, roadLeft - sw - 8);
+
+    ctx.save();
+    ctx.fillStyle = '#047857';
+    this.roundRect(ctx, sx, signY - 30, sw, 52, 6);
+    ctx.fill();
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '800 14px "Barlow Condensed", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('← EXIT · HOSPITAL [H]', sx + sw / 2, signY - 9);
+    ctx.fillStyle = '#fde047';
+    ctx.font = '700 11px "JetBrains Mono", monospace';
+    ctx.fillText(`${this.hospital.shortName.toUpperCase()} · 140m`, sx + sw / 2, signY + 12);
+
+    // Painted tapered slip-lane arrow along left highway edge
+    ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
+    ctx.beginPath();
+    ctx.moveTo(roadLeft + 10, signY + 4);
+    ctx.lineTo(roadLeft + 26, signY + 4);
+    ctx.lineTo(roadLeft + 26, signY - 22);
+    ctx.lineTo(roadLeft + 34, signY - 22);
+    ctx.lineTo(roadLeft + 18, signY - 40);
+    ctx.lineTo(roadLeft + 2, signY - 22);
+    ctx.lineTo(roadLeft + 10, signY - 22);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  private drawPoliticalBlockade(
+    ctx: CanvasRenderingContext2D,
+    roadLeft: number,
+    roadW: number,
+    y: number
+  ): void {
+    const partRatio = clamp(this.politicalClearProgress / 100, 0, 1);
+    const gapHalf = this.politicalActive ? partRatio * 34 : 52;
+    const midX = roadLeft + roadW / 2;
+
+    ctx.save();
+    // Asphalt shadow under barricade
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+    ctx.fillRect(roadLeft - 14, y - 34, roadW + 28, 72);
+
+    // Left & right parked dark convoy SUVs with flashing strobes
+    const suvOffset = gapHalf + 26;
+    [
+      midX - suvOffset - 22,
+      midX + suvOffset + 22,
+      roadLeft + 26,
+      roadLeft + roadW - 26,
+    ].forEach((sx, idx) => {
+      if (sx < roadLeft + 12 || sx > roadLeft + roadW - 12) return;
+      ctx.fillStyle = '#0f172a';
+      this.roundRect(ctx, sx - 20, y - 16, 40, 24, 5);
+      ctx.fill();
+      const strobe = Math.sin(this.animTime * 16 + idx) > 0;
+      ctx.fillStyle = strobe ? '#ef4444' : '#fbbf24';
+      ctx.fillRect(sx - 10, y - 7, 20, 5);
+    });
+
+    // Colorful political rally cloth banners stretching across road (parting as siren clears!)
+    const bannerColors = ['#16a34a', '#dc2626', '#f59e0b', '#1d4ed8'];
+    const leftSpan = Math.max(0, midX - gapHalf - (roadLeft - 10));
+    const rightSpan = Math.max(0, roadLeft + roadW + 10 - (midX + gapHalf));
+
+    if (leftSpan > 8) {
+      ctx.fillStyle = '#b91c1c';
+      ctx.fillRect(roadLeft - 10, y - 36, leftSpan, 24);
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(roadLeft - 10, y - 36, leftSpan, 24);
+    }
+    if (rightSpan > 8) {
+      ctx.fillStyle = '#15803d';
+      ctx.fillRect(midX + gapHalf, y - 36, rightSpan, 24);
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(midX + gapHalf, y - 36, rightSpan, 24);
+    }
+
+    // Center banner text while blocked
+    if (this.politicalActive && partRatio < 0.88) {
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '800 15px "Barlow Condensed", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('POLITICAL RALLY · ROAD CLOSED', midX, y - 19);
+    }
+
+    // Waving rally crowd figures & partisan flags
+    const count = Math.max(6, Math.floor(roadW / 32));
+    for (let i = 0; i < count; i++) {
+      const fx = roadLeft + 16 + (i / Math.max(1, count - 1)) * (roadW - 32);
+      if (Math.abs(fx - midX) < gapHalf + 6) continue;
+      const bob = Math.sin(this.animTime * 9 + i * 1.4) * 3;
+      const py = y + 20 + bob;
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(fx, py, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = bannerColors[i % bannerColors.length];
+      ctx.fillRect(fx - 5, py + 5, 10, 8);
+      // Waving party flag pole
+      ctx.fillStyle = bannerColors[(i + 1) % bannerColors.length];
+      ctx.fillRect(fx + 5, py - 10 + bob * 0.5, 9, 6);
+    }
+
+    ctx.restore();
   }
 
   private drawRoad(ctx: CanvasRenderingContext2D, h: number, roadLeft: number, roadW: number): void {
@@ -1774,110 +2360,240 @@ export class RescueGameEngine {
     ctx: CanvasRenderingContext2D,
     roadLeft: number,
     roadW: number,
-    gateY: number
+    gateY: number,
+    remainingMeters: number
   ): void {
-    // Reference-inspired tiled hospital courtyard bay on LEFT roadside + green dashed drop-off zone!
-    const bayW = Math.min(200, Math.max(120, roadLeft - 14));
-    const bayX = roadLeft - bayW - 6;
-    if (bayW >= 80) {
-      // Cream tiled plaza
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fillRect(bayX, gateY - 120, bayW, 240);
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.25)';
-      ctx.lineWidth = 1;
-      for (let ty = gateY - 120; ty <= gateY + 120; ty += 24) {
-        ctx.beginPath();
-        ctx.moveTo(bayX, ty);
-        ctx.lineTo(bayX + bayW, ty);
-        ctx.stroke();
-      }
+    // Keep MAIN HIGHWAY completely OPEN (never draw a centered overhead canopy blocking mobile view!)
+    // Draw subtle left-side exit slip apron + full off-highway civic emergency block:
+    // Police Station (top) + Hospital Building with bold [H] roof & Waving Medic (center) + Fire Station (bottom)
+    const isNarrow = this.width < 600;
+    const complexW = isNarrow ? 156 : Math.min(248, Math.max(176, roadLeft - 14));
+    const complexX = isNarrow ? 6 : roadLeft - complexW - 6;
 
-      // Parked miniature ambulances on top & bottom apron
-      [gateY - 94, gateY + 70].forEach((py) => {
-        ctx.fillStyle = '#ffffff';
-        this.roundRect(ctx, bayX + 16, py, 66, 30, 5);
-        ctx.fill();
-        ctx.strokeStyle = '#dc2626';
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-        ctx.fillStyle = '#dc2626';
-        ctx.fillRect(bayX + 38, py + 11, 18, 6);
-        ctx.fillRect(bayX + 44, py + 5, 6, 18);
-      });
+    // Painted off-highway slip apron linking left highway lane into Hospital bay
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(Math.max(0, roadLeft - 24), gateY - 68, 28, 136);
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([10, 8]);
+    ctx.beginPath();
+    ctx.moveTo(roadLeft - 18, gateY - 62);
+    ctx.lineTo(roadLeft + 10, gateY - 62);
+    ctx.moveTo(roadLeft - 18, gateY + 62);
+    ctx.lineTo(roadLeft + 10, gateY + 62);
+    ctx.stroke();
+    ctx.setLineDash([]);
 
-      // Blue Hospital plaque sign with Google Maps rating
-      ctx.fillStyle = '#1d4ed8';
-      this.roundRect(ctx, bayX + bayW - 68, gateY - 108, 60, 56, 6);
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(bayX + bayW - 50, gateY - 98, 24, 18);
-      ctx.fillStyle = '#dc2626';
-      ctx.fillRect(bayX + bayW - 44, gateY - 91, 12, 4);
-      ctx.fillRect(bayX + bayW - 40, gateY - 95, 4, 12);
-      ctx.fillStyle = '#fde047';
-      ctx.font = '800 11px "Barlow Condensed", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(`★ ${this.hospital.rating.toFixed(1)}`, bayX + bayW - 38, gateY - 64);
-
-      // Dashed emerald-green drop-off zone rectangle with red cross (matching user reference!)
-      ctx.save();
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
-      ctx.fillRect(bayX + 16, gateY - 46, bayW - 32, 92);
-      ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = 4;
-      ctx.setLineDash([12, 8]);
-      ctx.strokeRect(bayX + 16, gateY - 46, bayW - 32, 92);
-      ctx.setLineDash([]);
-      // Red cross center
-      ctx.fillStyle = '#ef4444';
-      ctx.fillRect(bayX + bayW / 2 - 18, gateY - 6, 36, 12);
-      ctx.fillRect(bayX + bayW / 2 - 6, gateY - 18, 12, 36);
-      ctx.restore();
-
-      // Google-Maps-style pulsing Blue [H] Location Pin
-      const pinX = bayX + bayW / 2 - 34;
-      const pinY = gateY - Math.abs(Math.sin(this.animTime * 4)) * 5;
-      ctx.fillStyle = '#2563eb';
-      ctx.beginPath();
-      ctx.arc(pinX, pinY - 10, 14, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.moveTo(pinX - 9, pinY - 2);
-      ctx.lineTo(pinX + 9, pinY - 2);
-      ctx.lineTo(pinX, pinY + 12);
-      ctx.closePath();
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '800 14px "Barlow Condensed", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('H', pinX, pinY - 5);
+    // Thin roadside arrival threshold line (non-blocking, crisp visual goal)
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(roadLeft, gateY - 5, roadW, 10);
+    ctx.fillStyle = '#10b981';
+    for (let x = roadLeft; x < roadLeft + roadW; x += 28) {
+      ctx.fillRect(x, gateY - 5, 14, 10);
     }
 
-    // Emergency striped finish line across road
+    // 1. POLICE STATION (directly above/beside hospital)
+    const policeY = gateY - 216;
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(complexX, policeY, complexW, 78);
+    ctx.fillStyle = '#1e3a8a';
+    this.roundRect(ctx, complexX + 6, policeY + 6, complexW - 44, 64, 6);
+    ctx.fill();
     ctx.fillStyle = '#f8fafc';
-    ctx.fillRect(roadLeft, gateY - 12, roadW, 24);
-    ctx.fillStyle = '#dc2626';
-    for (let x = roadLeft; x < roadLeft + roadW; x += 36) {
-      ctx.fillRect(x, gateY - 12, 18, 24);
-    }
-
-    // Overhead canopy displaying hospital name + Google Maps rating!
-    ctx.fillStyle = '#0f172a';
-    ctx.fillRect(roadLeft - 18, gateY - 50, roadW + 36, 52);
-    ctx.fillStyle = '#059669';
-    ctx.fillRect(roadLeft - 18, gateY - 50, roadW + 36, 6);
-
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = '800 24px "Barlow Condensed", sans-serif';
+    ctx.font = '800 13px "Barlow Condensed", sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(
-      `${this.hospital.shortName.toUpperCase()}  ·  ★ ${this.hospital.rating.toFixed(1)}`,
-      roadLeft + roadW / 2,
-      gateY - 15
-    );
+    ctx.fillText('POLICE STATION', complexX + (complexW - 38) / 2, policeY + 34);
+    // Flashing blue/red rooftop beacon
+    ctx.fillStyle = Math.sin(this.animTime * 14) > 0 ? '#38bdf8' : '#ef4444';
+    ctx.beginPath();
+    ctx.arc(complexX + (complexW - 38) / 2, policeY + 52, 5, 0, Math.PI * 2);
+    ctx.fill();
+    // Parked Police cruiser beside curb
+    ctx.fillStyle = '#f8fafc';
+    this.roundRect(ctx, complexX + complexW - 32, policeY + 20, 24, 38, 4);
+    ctx.fill();
+    ctx.fillStyle = '#1d4ed8';
+    ctx.fillRect(complexX + complexW - 32, policeY + 34, 24, 8);
+
+    // 2. HOSPITAL BUILDING WITH BOLD [H] ON TOP (main center block)
+    ctx.fillStyle = '#f1f5f9';
+    ctx.fillRect(complexX, gateY - 126, complexW, 252);
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.28)';
+    ctx.lineWidth = 1;
+    for (let ty = gateY - 126; ty <= gateY + 126; ty += 24) {
+      ctx.beginPath();
+      ctx.moveTo(complexX, ty);
+      ctx.lineTo(complexX + complexW, ty);
+      ctx.stroke();
+    }
+
+    // Hospital rooftop block with bold [H]
+    const bldgW = Math.max(70, complexW * 0.56);
+    ctx.fillStyle = '#ffffff';
+    this.roundRect(ctx, complexX + 6, gateY - 104, bldgW, 208, 8);
+    ctx.fill();
+    ctx.strokeStyle = '#059669';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Big roof Helipad circle + Bold H emblem
+    const hx = complexX + 6 + bldgW / 2;
+    const hy = gateY - 18;
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(hx, hy, Math.min(34, bldgW * 0.36), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '800 32px "Barlow Condensed", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('H', hx, hy + 11);
+
+    // Hospital short name + Google Maps Rating badge on rooftop
+    ctx.fillStyle = '#064e3b';
+    ctx.font = '800 12px "Barlow Condensed", sans-serif';
+    ctx.fillText(this.hospital.shortName.toUpperCase(), hx, gateY + 38);
+    ctx.fillStyle = '#d97706';
+    ctx.font = '800 12px "Barlow Condensed", sans-serif';
+    ctx.fillText(`★ ${this.hospital.rating.toFixed(1)}`, hx, gateY + 56);
+
+    // Emerald dashed drop-off bay directly beside hospital entrance (off-highway)
+    const bayLeft = complexX + bldgW + 10;
+    const bayWidth = Math.max(34, complexW - bldgW - 14);
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.24)';
+    ctx.fillRect(bayLeft, gateY - 56, bayWidth, 112);
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(bayLeft, gateY - 56, bayWidth, 112);
+    ctx.setLineDash([]);
+
+    // Parked white ambulance on apron
+    ctx.fillStyle = '#ffffff';
+    this.roundRect(ctx, bayLeft + 4, gateY - 102, Math.min(44, bayWidth - 6), 22, 4);
+    ctx.fill();
+    ctx.strokeStyle = '#dc2626';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Animated MEDICAL PERSON (Medic) stepping out waving bright guide batons as ambulance arrives!
+    const medicProgress = clamp((220 - remainingMeters) / 140, 0, 1);
+    const medicX = bayLeft + 8 + medicProgress * Math.min(26, bayWidth - 16);
+    const medicWave = Math.sin(this.animTime * 11) * 7;
+    const medicY = gateY;
+
+    // Guide pulsing circle under medic
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.72)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(medicX, medicY, 13 + Math.sin(this.animTime * 6) * 3, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Medic body (white coat / emerald scrubs)
+    ctx.fillStyle = '#059669';
+    ctx.beginPath();
+    ctx.arc(medicX, medicY, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(medicX, medicY, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    // Waving illuminated green marshaling batons
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(medicX + 4, medicY - 4);
+    ctx.lineTo(medicX + 12, medicY - 11 + medicWave);
+    ctx.moveTo(medicX + 4, medicY + 4);
+    ctx.lineTo(medicX + 12, medicY + 11 - medicWave);
+    ctx.stroke();
+
+    // 3. FIRE STATION (directly below/beside hospital)
+    const fireY = gateY + 138;
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(complexX, fireY, complexW, 78);
+    ctx.fillStyle = '#b91c1c';
+    this.roundRect(ctx, complexX + 6, fireY + 6, complexW - 44, 64, 6);
+    ctx.fill();
+    ctx.fillStyle = '#fef08a';
+    ctx.font = '800 13px "Barlow Condensed", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('FIRE STATION 1122', complexX + (complexW - 38) / 2, fireY + 34);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(complexX + 16, fireY + 46, 22, 16);
+    ctx.fillRect(complexX + 44, fireY + 46, 22, 16);
+    // Parked red Fire Engine beside curb
+    ctx.fillStyle = '#dc2626';
+    this.roundRect(ctx, complexX + complexW - 32, fireY + 16, 24, 46, 4);
+    ctx.fill();
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(complexX + complexW - 26, fireY + 28, 12, 24);
   }
 
   private drawHazard(ctx: CanvasRenderingContext2D, x: number, y: number, hz: RoadHazard): void {
+    if (hz.kind === 'traffic_wreck') {
+      ctx.save();
+      ctx.translate(x, y);
+
+      // Debris / shattered glass speckles & oil slick around collision
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.45)';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, hz.width * 0.46, hz.height * 0.42, 0.15, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.62)';
+      for (let d = 0; d < 8; d++) {
+        const dx = Math.cos(d * 1.1) * (16 + (d % 3) * 10);
+        const dy = Math.sin(d * 1.7) * (14 + (d % 2) * 12);
+        ctx.fillRect(dx, dy, 3, 3);
+      }
+
+      // Crashed car #1 (angled sedan)
+      ctx.save();
+      ctx.translate(-16, -6);
+      ctx.rotate(-0.46);
+      this.drawCarShell(ctx, 16, 30, '#cbd5e1', { windshieldTint: '#0f172a' });
+      ctx.fillStyle = Math.sin(this.animTime * 10) > 0 ? '#fbbf24' : '#78350f';
+      ctx.fillRect(-13, 25, 6, 4);
+      ctx.fillRect(7, 25, 6, 4);
+      ctx.restore();
+
+      // Crashed car #2 (angled taxi/car colliding into side)
+      ctx.save();
+      ctx.translate(18, 6);
+      ctx.rotate(0.58);
+      this.drawCarShell(ctx, 16, 30, '#facc15', { roofColor: '#eab308' });
+      ctx.fillStyle = Math.sin(this.animTime * 10 + 1.5) > 0 ? '#ef4444' : '#7f1d1d';
+      ctx.fillRect(-13, -29, 6, 4);
+      ctx.fillRect(7, -29, 6, 4);
+      ctx.restore();
+
+      // Smoke plume puff hovering over crumpled hoods
+      const smokeR = 12 + Math.sin(this.animTime * 5) * 3;
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.42)';
+      ctx.beginPath();
+      ctx.arc(0, -10, smokeR, 0, Math.PI * 2);
+      ctx.arc(7, -18, smokeR * 0.72, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Compact warning triangle behind wreck
+      ctx.fillStyle = '#f97316';
+      ctx.beginPath();
+      ctx.moveTo(0, hz.height * 0.48 - 10);
+      ctx.lineTo(8, hz.height * 0.48);
+      ctx.lineTo(-8, hz.height * 0.48);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#fef08a';
+      ctx.font = '800 12px "Barlow Condensed", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('ACCIDENT', 0, -hz.height * 0.42);
+      ctx.restore();
+      return;
+    }
+
     if (hz.kind === 'kmc_dirt') {
       ctx.fillStyle = 'rgba(146, 102, 56, 0.52)';
       this.roundRect(ctx, x - hz.width / 2, y - hz.height / 2, hz.width, hz.height, 14);
@@ -2048,6 +2764,258 @@ export class RescueGameEngine {
     ctx.restore();
   }
 
+  private drawLahoreOrangeTrain(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    roadRight: number
+  ): void {
+    const rightSpace = w - roadRight;
+    if (rightSpace < 30) return;
+
+    const trackW = Math.min(54, Math.max(30, rightSpace - 8));
+    const tx = roadRight + Math.min(18, Math.max(2, (rightSpace - trackW) * 0.25));
+
+    ctx.save();
+    // Elevated concrete viaduct drop shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+    ctx.fillRect(tx + 8, 0, trackW, h);
+
+    // Viaduct concrete deck + raised parapets
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(tx, 0, trackW, h);
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(tx, 0, 5, h);
+    ctx.fillRect(tx + trackW - 5, 0, 5, h);
+    // Lahore Orange Line signature trim stripe on parapet
+    ctx.fillStyle = '#f97316';
+    ctx.fillRect(tx + 1, 0, 2, h);
+
+    // Scrolling rail sleepers & twin steel rails
+    const sleeperGap = 22;
+    const sOff = ((this.scrollY * 0.92) % sleeperGap + sleeperGap) % sleeperGap;
+    ctx.fillStyle = '#475569';
+    for (let y = sOff - sleeperGap; y < h + sleeperGap; y += sleeperGap) {
+      ctx.fillRect(tx + 9, y, trackW - 18, 4);
+    }
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(tx + trackW * 0.3, 0, 2.5, h);
+    ctx.fillRect(tx + trackW * 0.7 - 2.5, 0, 2.5, h);
+
+    // Periodic articulated 4-car Lahore Orange Line Metro Train gliding past!
+    const carCount = 4;
+    const carH = 122;
+    const gap = 8;
+    const trainTotalH = carCount * carH + (carCount - 1) * gap;
+    const cycle = h + trainTotalH + 560;
+    const headY = ((this.animTime * 270) % cycle) - trainTotalH - 220;
+
+    const trainW = trackW - 12;
+    const trainX = tx + 6;
+
+    // Train soft shadow on viaduct deck
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+    this.roundRect(ctx, trainX + 4, headY + 4, trainW, trainTotalH, 10);
+    ctx.fill();
+
+    // Glowing train LED headlight beam (traveling downward past ambulance)
+    const beamY = headY + trainTotalH;
+    const tg = ctx.createLinearGradient(0, beamY, 0, beamY + 86);
+    tg.addColorStop(0, 'rgba(254, 249, 195, 0.45)');
+    tg.addColorStop(1, 'rgba(254, 249, 195, 0)');
+    ctx.fillStyle = tg;
+    ctx.beginPath();
+    ctx.moveTo(trainX + 4, beamY);
+    ctx.lineTo(trainX + trainW - 4, beamY);
+    ctx.lineTo(trainX + trainW + 10, beamY + 86);
+    ctx.lineTo(trainX - 10, beamY + 86);
+    ctx.closePath();
+    ctx.fill();
+
+    for (let i = 0; i < carCount; i++) {
+      const cy = headY + i * (carH + gap);
+      const isRearCap = i === 0;
+      const isFrontCap = i === carCount - 1;
+
+      // Rubber accordion gangway between cars
+      if (i > 0) {
+        ctx.fillStyle = '#1e293b';
+        ctx.fillRect(trainX + 5, cy - gap, trainW - 10, gap);
+        ctx.fillStyle = '#334155';
+        ctx.fillRect(trainX + 7, cy - gap + 2, trainW - 14, 2);
+      }
+
+      // Main sleek orange metro car roof shell
+      ctx.fillStyle = '#f97316';
+      this.roundRect(ctx, trainX, cy, trainW, carH, isRearCap || isFrontCap ? 14 : 4);
+      ctx.fill();
+
+      // White sleek center aerodynamic roof band
+      ctx.fillStyle = '#f8fafc';
+      this.roundRect(ctx, trainX + 5, cy + 6, trainW - 10, carH - 12, 4);
+      ctx.fill();
+
+      // Deep orange racing pinstripe spine
+      ctx.fillStyle = '#ea580c';
+      ctx.fillRect(trainX + trainW / 2 - 4, cy + 10, 8, carH - 20);
+
+      // Rooftop HVAC air conditioning units
+      ctx.fillStyle = '#cbd5e1';
+      this.roundRect(ctx, trainX + 7, cy + 20, trainW - 14, 22, 3);
+      ctx.fill();
+      this.roundRect(ctx, trainX + 7, cy + carH - 42, trainW - 14, 22, 3);
+      ctx.fill();
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(trainX + 10, cy + 24, trainW - 20, 14);
+      ctx.fillRect(trainX + 10, cy + carH - 38, trainW - 20, 14);
+
+      // Curved cab windshields on front & rear nose
+      if (isFrontCap) {
+        ctx.fillStyle = '#0f172a';
+        this.roundRect(ctx, trainX + 4, cy + carH - 15, trainW - 8, 10, 5);
+        ctx.fill();
+        ctx.fillStyle = '#fef08a';
+        ctx.fillRect(trainX + 6, cy + carH - 4, 7, 3);
+        ctx.fillRect(trainX + trainW - 13, cy + carH - 4, 7, 3);
+      } else if (isRearCap) {
+        ctx.fillStyle = '#0f172a';
+        this.roundRect(ctx, trainX + 4, cy + 5, trainW - 8, 10, 5);
+        ctx.fill();
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(trainX + 6, cy + 1, 7, 3);
+        ctx.fillRect(trainX + trainW - 13, cy + 1, 7, 3);
+      }
+    }
+
+    // Compact vertical plaque on viaduct rail wall
+    if (trackW >= 36 && headY > -120 && headY < h) {
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+      this.roundRect(ctx, tx - 4, headY + trainTotalH / 2 - 12, trackW + 8, 20, 4);
+      ctx.fill();
+      ctx.fillStyle = '#fb923c';
+      ctx.font = '800 10px "Barlow Condensed", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('ORANGE LINE', tx + trackW / 2, headY + trainTotalH / 2 + 2);
+    }
+
+    ctx.restore();
+  }
+
+  private drawCarShell(
+    ctx: CanvasRenderingContext2D,
+    hw: number,
+    hh: number,
+    bodyColor: string,
+    opts?: {
+      roofColor?: string;
+      sunroof?: boolean;
+      spoiler?: boolean;
+      isSuv?: boolean;
+      windshieldTint?: string;
+    }
+  ): void {
+    const noseTaper = opts?.isSuv ? 3.5 : 6;
+    const tailTaper = opts?.isSuv ? 2 : 4.5;
+
+    // 4 subtle protruding tires inside wheel arches
+    ctx.fillStyle = '#090b10';
+    [-hh + 15, hh - 21].forEach((ty) => {
+      ctx.fillRect(-hw - 2.2, ty, 3.8, 12);
+      ctx.fillRect(hw - 1.6, ty, 3.8, 12);
+    });
+
+    // Sculpted aerodynamic body contour (NOT a flat rectangle!)
+    ctx.fillStyle = bodyColor;
+    ctx.beginPath();
+    ctx.moveTo(-hw + noseTaper, -hh);
+    ctx.quadraticCurveTo(0, -hh - 4, hw - noseTaper, -hh);
+    ctx.quadraticCurveTo(hw + 1, -hh + 12, hw, -hh + 26);
+    ctx.lineTo(hw, hh - 18);
+    ctx.quadraticCurveTo(hw, hh - 4, hw - tailTaper, hh);
+    ctx.quadraticCurveTo(0, hh + 2.5, -hw + tailTaper, hh);
+    ctx.quadraticCurveTo(-hw, hh - 4, -hw, hh - 18);
+    ctx.lineTo(-hw, -hh + 26);
+    ctx.quadraticCurveTo(-hw - 1, -hh + 12, -hw + noseTaper, -hh);
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle body outline for crisp separation from asphalt
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Protruding wing mirrors
+    ctx.fillStyle = bodyColor;
+    ctx.beginPath();
+    ctx.ellipse(-hw - 3, -hh + 24, 3.5, 2, -0.25, 0, Math.PI * 2);
+    ctx.ellipse(hw + 3, -hh + 24, 3.5, 2, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sculpted hood crease lines
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.24)';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(-hw + 9, -hh + 5);
+    ctx.lineTo(-hw + 7, -hh + 19);
+    ctx.moveTo(hw - 9, -hh + 5);
+    ctx.lineTo(hw - 7, -hh + 19);
+    ctx.stroke();
+
+    // Curved front wraparound windshield with glass glare
+    const glass = opts?.windshieldTint ?? '#0f172a';
+    ctx.fillStyle = glass;
+    ctx.beginPath();
+    ctx.moveTo(-hw + 6, -hh + 17);
+    ctx.quadraticCurveTo(0, -hh + 13.5, hw - 6, -hh + 17);
+    ctx.lineTo(hw - 4.5, -hh + 30);
+    ctx.quadraticCurveTo(0, -hh + 27, -hw + 4.5, -hh + 30);
+    ctx.closePath();
+    ctx.fill();
+    // Diagonal windshield reflection streak
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.25)';
+    ctx.beginPath();
+    ctx.moveTo(-hw + 9, -hh + 17.5);
+    ctx.lineTo(-hw + 16, -hh + 16.5);
+    ctx.lineTo(-hw + 11, -hh + 28.5);
+    ctx.lineTo(-hw + 6.5, -hh + 28.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Rear curved glass
+    ctx.fillStyle = glass;
+    ctx.beginPath();
+    ctx.moveTo(-hw + 5.5, hh - 24);
+    ctx.quadraticCurveTo(0, hh - 21.5, hw - 5.5, hh - 24);
+    ctx.lineTo(hw - 7.5, hh - 13);
+    ctx.quadraticCurveTo(0, hh - 11.5, -hw + 7.5, hh - 13);
+    ctx.closePath();
+    ctx.fill();
+
+    // Roof crown panel
+    const roofH = hh - 24 - (-hh + 30);
+    ctx.fillStyle = opts?.roofColor ?? bodyColor;
+    this.roundRect(ctx, -hw + 5.5, -hh + 30, (hw - 5.5) * 2, roofH, 5);
+    ctx.fill();
+
+    if (opts?.sunroof) {
+      ctx.fillStyle = '#0f172a';
+      this.roundRect(ctx, -hw + 9, -hh + 34, (hw - 9) * 2, Math.min(13, roofH - 8), 3);
+      ctx.fill();
+    }
+
+    if (opts?.spoiler) {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(-hw + 3, hh - 6, hw * 2 - 6, 3.5);
+    }
+
+    // Contoured front headlights
+    ctx.fillStyle = '#fef9c3';
+    ctx.beginPath();
+    ctx.ellipse(-hw + 8.5, -hh + 2.5, 4.5, 2, -0.25, 0, Math.PI * 2);
+    ctx.ellipse(hw - 8.5, -hh + 2.5, 4.5, 2, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   private drawVehicle(ctx: CanvasRenderingContext2D, x: number, y: number, v: TrafficVehicle): void {
     const hw = v.width / 2;
     const hh = v.height / 2;
@@ -2070,92 +3038,311 @@ export class RescueGameEngine {
     ctx.translate(x, y);
     ctx.rotate(clamp(v.vx / 900, -0.18, 0.18));
 
+    // Soft contoured ground shadow
     ctx.fillStyle = 'rgba(0,0,0,0.34)';
-    this.roundRect(ctx, -hw + 4, -hh + 6, v.width, v.height, 7);
+    ctx.beginPath();
+    ctx.ellipse(3.5, 5, hw * 0.96, hh * 0.96, 0, 0, Math.PI * 2);
     ctx.fill();
 
     if (v.inSirenCone && !v.yielding && Math.sin(this.animTime * 16) > 0) {
       ctx.strokeStyle = 'rgba(251, 191, 36, 0.72)';
       ctx.lineWidth = 2.5;
-      this.roundRect(ctx, -hw - 5, -hh - 5, v.width + 10, v.height + 10, 9);
+      this.roundRect(ctx, -hw - 5, -hh - 5, v.width + 10, v.height + 10, 11);
       ctx.stroke();
     } else if (v.yielding) {
       ctx.strokeStyle = 'rgba(52, 211, 153, 0.65)';
       ctx.lineWidth = 2;
-      this.roundRect(ctx, -hw - 4, -hh - 4, v.width + 8, v.height + 8, 9);
+      this.roundRect(ctx, -hw - 4, -hh - 4, v.width + 8, v.height + 8, 10);
       ctx.stroke();
     }
 
     const baseCol = v.hitFlash > 0.25 ? '#ffffff' : v.color;
 
     if (v.kind === 'motorcycle') {
+      // Exposed tires + mudguard
+      ctx.fillStyle = '#090b10';
+      ctx.fillRect(-3.2, -hh, 6.4, 14);
+      ctx.fillRect(-3.5, hh - 13, 7, 13);
+      // Chrome handlebars + grips
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(-10, -hh + 13);
+      ctx.lineTo(10, -hh + 13);
+      ctx.stroke();
       ctx.fillStyle = '#0f172a';
-      ctx.fillRect(-3, -hh, 6, v.height);
+      ctx.fillRect(-11.5, -hh + 11.5, 4, 3);
+      ctx.fillRect(7.5, -hh + 11.5, 4, 3);
+      // Sculpted tank & seat
       ctx.fillStyle = baseCol;
-      this.roundRect(ctx, -6, -hh + 6, 12, v.height - 12, 4);
+      ctx.beginPath();
+      ctx.ellipse(0, -4, 5.5, 13, 0, 0, Math.PI * 2);
       ctx.fill();
+      // Rider shoulders & arms reaching handlebars
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.ellipse(0, 3, 9.5, 6.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(-7, 2);
+      ctx.lineTo(-8, -hh + 13);
+      ctx.moveTo(7, 2);
+      ctx.lineTo(8, -hh + 13);
+      ctx.stroke();
+      // Glossy helmet with dark visor highlight
       ctx.fillStyle = '#f8fafc';
       ctx.beginPath();
-      ctx.arc(0, 2, 6, 0, Math.PI * 2);
+      ctx.arc(0, 0, 5.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(0, -1.5, 4.4, Math.PI * 1.15, Math.PI * 1.85);
       ctx.fill();
     } else if (v.kind === 'rickshaw') {
-      ctx.fillStyle = baseCol;
-      this.roundRect(ctx, -hw, -hh + 8, v.width, v.height - 8, 8);
-      ctx.fill();
-      ctx.fillStyle = '#14532d';
+      // Authentic Pakistani CNG Auto-Rickshaw (tapered teardrop nose, single front wheel, curved ribbed canopy)
+      ctx.fillStyle = '#090b10';
+      ctx.fillRect(-3.5, -hh - 1, 7, 10); // single front tire
+      ctx.fillRect(-hw - 1.5, hh - 16, 4, 12); // rear left tire
+      ctx.fillRect(hw - 2.5, hh - 16, 4, 12); // rear right tire
+
+      // Teardrop emerald-green front cowling nose
+      ctx.fillStyle = v.hitFlash > 0.25 ? '#ffffff' : '#15803d';
       ctx.beginPath();
-      ctx.moveTo(-hw + 5, -hh + 10);
-      ctx.lineTo(0, -hh);
-      ctx.lineTo(hw - 5, -hh + 10);
+      ctx.moveTo(0, -hh + 1);
+      ctx.quadraticCurveTo(hw + 1, -hh + 14, hw - 1, -hh + 28);
+      ctx.lineTo(-hw + 1, -hh + 28);
+      ctx.quadraticCurveTo(-hw - 1, -hh + 14, 0, -hh + 1);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = '#fde047';
-      this.roundRect(ctx, -hw + 3, -hh + 12, v.width - 6, v.height - 18, 5);
+
+      // Small curved windshield & headlight lens
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(0, -hh + 4, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.moveTo(-hw + 5, -hh + 16);
+      ctx.quadraticCurveTo(0, -hh + 12, hw - 5, -hh + 16);
+      ctx.lineTo(hw - 4, -hh + 22);
+      ctx.lineTo(-hw + 4, -hh + 22);
+      ctx.closePath();
+      ctx.fill();
+
+      // Curved yellow/green stitched ribbed canvas roof canopy
+      ctx.fillStyle = baseCol;
+      ctx.beginPath();
+      ctx.moveTo(-hw + 1, -hh + 22);
+      ctx.quadraticCurveTo(0, -hh + 18, hw - 1, -hh + 22);
+      ctx.quadraticCurveTo(hw + 1, 0, hw - 2, hh - 3);
+      ctx.quadraticCurveTo(0, hh + 2, -hw + 2, hh - 3);
+      ctx.quadraticCurveTo(-hw - 1, 0, -hw + 1, -hh + 22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(20, 83, 45, 0.55)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // Canopy structural ribs
+      ctx.beginPath();
+      ctx.moveTo(-hw + 2, -hh + 33);
+      ctx.lineTo(hw - 2, -hh + 33);
+      ctx.moveTo(-hw + 2, hh - 13);
+      ctx.lineTo(hw - 2, hh - 13);
+      ctx.stroke();
+      // Rear green trim bar
+      ctx.fillStyle = '#14532d';
+      this.roundRect(ctx, -hw + 4, hh - 7, v.width - 8, 5, 2);
       ctx.fill();
     } else if (v.kind === 'qingqi') {
-      ctx.fillStyle = baseCol;
-      this.roundRect(ctx, -hw, -hh + 8, v.width, v.height - 8, 6);
+      // Chingchi Motorcycle-Rickshaw (exposed bike front + open striped canvas canopy)
+      ctx.fillStyle = '#090b10';
+      ctx.fillRect(-3, -hh, 6, 12); // front bike tire
+      ctx.fillRect(-hw - 1.5, hh - 16, 4, 12);
+      ctx.fillRect(hw - 2.5, hh - 16, 4, 12);
+
+      // Front handlebars & bike rider with helmet
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(-10, -hh + 10);
+      ctx.lineTo(10, -hh + 10);
+      ctx.stroke();
+      ctx.fillStyle = '#1e293b';
+      ctx.beginPath();
+      ctx.ellipse(0, -hh + 18, 8.5, 5.5, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.fillStyle = '#facc15';
-      this.roundRect(ctx, -10, -hh, 20, 20, 5);
+      ctx.beginPath();
+      ctx.arc(0, -hh + 16, 5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#f1f5f9';
-      ctx.fillRect(-hw + 4, -hh + 22, v.width - 8, v.height - 28);
-    } else if (v.kind === 'bus') {
+
+      // Steel framed rear passenger canopy with red/blue awning stripes
+      ctx.fillStyle = '#f8fafc';
+      this.roundRect(ctx, -hw, -hh + 25, v.width, v.height - 27, 6);
+      ctx.fill();
       ctx.fillStyle = baseCol;
-      this.roundRect(ctx, -hw, -hh, v.width, v.height, 8);
+      ctx.fillRect(-hw + 2, -hh + 27, v.width - 4, 8);
+      ctx.fillRect(-hw + 2, hh - 12, v.width - 4, 8);
+      ctx.fillStyle = '#1d4ed8';
+      ctx.fillRect(-hw + 2, -hh + 41, v.width - 4, 7);
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.6;
+      this.roundRect(ctx, -hw, -hh + 25, v.width, v.height - 27, 6);
+      ctx.stroke();
+    } else if (v.kind === 'taxi') {
+      // Iconic Pakistani Yellow-Black Taxi with checkered shoulder band & glowing TAXI roof lamp!
+      this.drawCarShell(ctx, hw, hh, '#facc15', { roofColor: '#eab308' });
+      // Black front & rear bumper trim
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(-hw + 7, -hh + 1, v.width - 14, 3);
+      ctx.fillRect(-hw + 7, hh - 3.5, v.width - 14, 3);
+      // Alternating black-and-white checkered stripes on both side doors
+      for (let i = 0; i < 6; i++) {
+        ctx.fillStyle = i % 2 === 0 ? '#0f172a' : '#f8fafc';
+        ctx.fillRect(-hw + 1, -hh + 29 + i * 5.2, 3, 5.2);
+        ctx.fillRect(hw - 4, -hh + 29 + i * 5.2, 3, 5.2);
+      }
+      // Illuminated amber rooftop TAXI sign box
+      ctx.fillStyle = '#0f172a';
+      this.roundRect(ctx, -11, -7, 22, 11, 2);
       ctx.fill();
-      ctx.fillStyle = '#facc15';
-      ctx.fillRect(-hw + 4, -hh - 2, v.width - 8, 8);
-      ctx.fillStyle = v.accentColor;
-      ctx.fillRect(-hw + 4, -hh + 24, v.width - 8, 16);
       ctx.fillStyle = '#fef08a';
-      ctx.fillRect(-hw + 6, -hh + 44, v.width - 12, 12);
-      ctx.fillStyle = '#dc2626';
-      ctx.fillRect(-hw + 4, -hh + 62, v.width - 8, 10);
+      ctx.font = '800 7px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('TAXI', 0, 1);
+    } else if (v.kind === 'uber') {
+      // Modern Uber / Ride-Share Car (sleek metallic shell, sunroof, teal/white rideshare beacon!)
+      this.drawCarShell(ctx, hw, hh, baseCol, { sunroof: true, spoiler: true });
+      // Glowing rideshare windshield sticker & rooftop badge
       ctx.fillStyle = '#0f172a';
-      this.roundRect(ctx, -hw + 4, -hh + 8, v.width - 8, 12, 3);
+      this.roundRect(ctx, -9, -5, 18, 12, 3);
       ctx.fill();
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '800 8px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('U', 0, 3.5);
+    } else if (v.kind === 'bus') {
+      // KARACHI-ONLY FANCY PAKISTANI TRUCK-ART BUS (ornate taj crown, fairy lights, luggage rack, floral mandalas!)
+      // Extended chrome wing mirrors
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-hw, -hh + 12);
+      ctx.lineTo(-hw - 7, -hh + 9);
+      ctx.moveTo(hw, -hh + 12);
+      ctx.lineTo(hw + 7, -hh + 9);
+      ctx.stroke();
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(-hw - 8.5, -hh + 6, 3, 6);
+      ctx.fillRect(hw + 5.5, -hh + 6, 3, 6);
+
+      // Ornate contoured bus roof shell
+      ctx.fillStyle = v.hitFlash > 0.25 ? '#ffffff' : '#0f766e';
+      this.roundRect(ctx, -hw, -hh, v.width, v.height, 11);
+      ctx.fill();
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2.2;
+      this.roundRect(ctx, -hw + 2, -hh + 2, v.width - 4, v.height - 4, 9);
+      ctx.stroke();
+
+      // Painted arched Taj/Crown crest protruding at front roofline
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.moveTo(-hw + 4, -hh + 10);
+      ctx.quadraticCurveTo(0, -hh - 8, hw - 4, -hh + 10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#ec4899';
+      ctx.beginPath();
+      ctx.arc(0, -hh + 4, 5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Tinted front panoramic windshield
+      ctx.fillStyle = '#0f172a';
+      this.roundRect(ctx, -hw + 5, -hh + 10, v.width - 10, 12, 3);
+      ctx.fill();
+
+      // Roof brass luggage rack packed with colorful bundles & spare tire
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(-hw + 6, -hh + 28, v.width - 12, 62);
+      ctx.fillStyle = '#38bdf8';
+      this.roundRect(ctx, -hw + 9, -hh + 31, 18, 22, 3);
+      ctx.fill();
+      ctx.fillStyle = '#f43f5e';
+      this.roundRect(ctx, 2, -hh + 31, 18, 18, 3);
+      ctx.fill();
+      ctx.fillStyle = '#eab308';
+      this.roundRect(ctx, -hw + 9, -hh + 56, 22, 16, 3);
+      ctx.fill();
+      // Spare tire tied on rack
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(11, -hh + 70, 9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath();
+      ctx.arc(11, -hh + 70, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Ornate floral truck-art medallions along rear roof deck
+      const artCols = ['#ec4899', '#facc15', '#22d3ee', '#fb923c'];
+      [hh - 36, hh - 16].forEach((my, idx) => {
+        ctx.fillStyle = artCols[idx % artCols.length];
+        ctx.beginPath();
+        ctx.moveTo(0, my - 9);
+        ctx.lineTo(14, my);
+        ctx.lineTo(0, my + 9);
+        ctx.lineTo(-14, my);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = '#f8fafc';
+        ctx.beginPath();
+        ctx.arc(0, my, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      // Blinking multi-color fairy lights lining both edges of the bus!
+      const fairyCols = ['#fde047', '#f43f5e', '#22d3ee', '#4ade80'];
+      for (let fy = -hh + 18; fy < hh - 8; fy += 14) {
+        const phase = Math.floor(this.animTime * 6 + fy * 0.1) % fairyCols.length;
+        ctx.fillStyle = fairyCols[phase];
+        ctx.beginPath();
+        ctx.arc(-hw + 3.5, fy, 2.2, 0, Math.PI * 2);
+        ctx.arc(hw - 3.5, fy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
     } else if (v.kind === 'vip_escort') {
-      ctx.fillStyle = '#0f172a';
-      this.roundRect(ctx, -hw, -hh, v.width, v.height, 8);
-      ctx.fill();
-      ctx.fillStyle = Math.sin(this.animTime * 16) > 0 ? '#fbbf24' : '#78350f';
-      ctx.fillRect(-10, -4, 20, 6);
+      this.drawCarShell(ctx, hw, hh, '#111827', {
+        isSuv: true,
+        roofColor: '#0f172a',
+        windshieldTint: '#020617',
+      });
+      // Roof rails + alternating amber/red escort grille strobe
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(-hw + 7, -hh + 30, 2.2, hh * 1.15 - 24);
+      ctx.fillRect(hw - 9.2, -hh + 30, 2.2, hh * 1.15 - 24);
+      ctx.fillStyle = Math.sin(this.animTime * 16) > 0 ? '#fbbf24' : '#ef4444';
+      ctx.fillRect(-10, -hh + 2, 20, 4);
     } else {
-      ctx.fillStyle = baseCol;
-      this.roundRect(ctx, -hw, -hh, v.width, v.height, 8);
-      ctx.fill();
-      ctx.fillStyle = '#0f172a';
-      this.roundRect(ctx, -hw + 5, -hh + 16, v.width - 10, 14, 3);
-      ctx.fill();
-      this.roundRect(ctx, -hw + 6, hh - 20, v.width - 12, 10, 2);
-      ctx.fill();
+      // Sculpted private car (sedan / hatchback)
+      this.drawCarShell(ctx, hw, hh, baseCol, { sunroof: v.id % 3 === 0 });
     }
 
+    // Glowing contoured brake / tail lamps
     ctx.fillStyle = `rgba(239, 68, 68, ${v.braking ? 1 : 0.45})`;
-    ctx.fillRect(-hw + 4, hh - 4, 8, 4);
-    ctx.fillRect(hw - 12, hh - 4, 8, 4);
+    if (v.kind !== 'motorcycle') {
+      ctx.fillRect(-hw + 5, hh - 4.2, v.kind === 'bus' ? 12 : 8, 3.8);
+      ctx.fillRect(hw - (v.kind === 'bus' ? 17 : 13), hh - 4.2, v.kind === 'bus' ? 12 : 8, 3.8);
+    } else {
+      ctx.fillRect(-2.5, hh - 3, 5, 3);
+    }
     ctx.restore();
   }
 
@@ -2217,22 +3404,44 @@ export class RescueGameEngine {
     ctx.rotate(this.player.angle);
 
     ctx.fillStyle = 'rgba(0,0,0,0.45)';
-    this.roundRect(ctx, -hw + 5, -hh + 8, PLAYER_WIDTH, PLAYER_HEIGHT, 9);
+    this.roundRect(ctx, -hw + 5, -hh + 8, PLAYER_WIDTH, PLAYER_HEIGHT, 10);
     ctx.fill();
 
+    // Exposed ambulance wheels + side mirrors
+    ctx.fillStyle = '#090b10';
+    [-hh + 15, hh - 21].forEach((ty) => {
+      ctx.fillRect(-hw - 2, ty, 3.5, 13);
+      ctx.fillRect(hw - 1.5, ty, 3.5, 13);
+    });
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.ellipse(-hw - 3, -hh + 22, 3.5, 2, -0.25, 0, Math.PI * 2);
+    ctx.ellipse(hw + 3, -hh + 22, 3.5, 2, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sculpted rounded ambulance shell
     ctx.fillStyle = this.player.hitFlash > 0.25 ? '#fca5a5' : '#f8fafc';
-    this.roundRect(ctx, -hw, -hh, PLAYER_WIDTH, PLAYER_HEIGHT, 9);
+    ctx.beginPath();
+    ctx.moveTo(-hw + 5, -hh);
+    ctx.quadraticCurveTo(0, -hh - 3.5, hw - 5, -hh);
+    ctx.quadraticCurveTo(hw + 1, -hh + 12, hw, -hh + 24);
+    ctx.lineTo(hw, hh - 10);
+    ctx.quadraticCurveTo(hw, hh, hw - 5, hh);
+    ctx.lineTo(-hw + 5, hh);
+    ctx.quadraticCurveTo(-hw, hh, -hw, hh - 10);
+    ctx.lineTo(-hw, -hh + 24);
+    ctx.quadraticCurveTo(-hw - 1, -hh + 12, -hw + 5, -hh);
+    ctx.closePath();
     ctx.fill();
 
     if (isEdhi) {
       // Iconic EDHI 115 Fast & Furious Livery!
-      ctx.fillStyle = '#0284c7'; // Edhi blue racing stripes
+      ctx.fillStyle = '#0284c7';
       ctx.fillRect(-hw, -hh + 22, 5, PLAYER_HEIGHT - 24);
       ctx.fillRect(hw - 5, -hh + 22, 5, PLAYER_HEIGHT - 24);
-      ctx.fillStyle = '#16a34a'; // Edhi emerald hood nose
+      ctx.fillStyle = '#16a34a';
       this.roundRect(ctx, -hw + 3, -hh + 2, PLAYER_WIDTH - 6, 13, 4);
       ctx.fill();
-      // Rear street-racer wing spoiler
       ctx.fillStyle = '#0f172a';
       ctx.fillRect(-hw - 3, hh - 9, PLAYER_WIDTH + 6, 7);
       ctx.fillStyle = '#22d3ee';
@@ -2250,6 +3459,38 @@ export class RescueGameEngine {
     ctx.fillStyle = '#0f172a';
     this.roundRect(ctx, -hw + 4, -hh + 16, PLAYER_WIDTH - 8, 13, 3);
     ctx.fill();
+
+    // Visible physical collision damage (scuffs, dents & spiderweb windshield cracks!)
+    if (this.player.chassisDamage >= 15) {
+      ctx.strokeStyle = 'rgba(30, 41, 59, 0.72)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-hw + 4, -hh + 6);
+      ctx.lineTo(-4, -hh + 10);
+      ctx.moveTo(hw - 5, -hh + 8);
+      ctx.lineTo(5, -hh + 4);
+      ctx.stroke();
+    }
+    if (this.player.chassisDamage >= 35) {
+      // Cracked windshield spiderweb + side scrapes
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.85)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(-7, -hh + 21);
+      ctx.lineTo(-14, -hh + 17);
+      ctx.moveTo(-7, -hh + 21);
+      ctx.lineTo(-2, -hh + 27);
+      ctx.moveTo(-7, -hh + 21);
+      ctx.lineTo(4, -hh + 18);
+      ctx.stroke();
+    }
+    if (this.player.chassisDamage >= 60) {
+      // Scorched bumper dent mark
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.6)';
+      ctx.beginPath();
+      ctx.ellipse(-6, -hh + 4, 8, 3.5, 0.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     // Roof Cross / Crescent
     ctx.fillStyle = isEdhi ? '#16a34a' : '#dc2626';

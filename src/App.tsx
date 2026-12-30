@@ -42,6 +42,10 @@ const INITIAL_HUD: HudSnapshot = {
   puddleSlip: false,
   dirtBump: false,
   criticalAlert: false,
+  politicalBlockadeActive: false,
+  politicalClearProgress: 0,
+  quaidParkVisible: false,
+  cameraView: 'gta6',
   muted: false,
   upgrades: { engine: 0, siren: 0, suspension: 0, icu: 0 },
   highestLevel: 1,
@@ -124,7 +128,7 @@ export default function App() {
       <canvas
         ref={canvasRef}
         data-testid="game-canvas"
-        className="block w-full h-full"
+        className="block w-full h-full touch-none"
         aria-label="Rescue 1122 Rush Hour game canvas"
       />
 
@@ -133,6 +137,8 @@ export default function App() {
           bestScore={hud.bestScore}
           selectedCity={hud.cityId}
           selectedHospital={hud.hospital}
+          cameraView={hud.cameraView}
+          onSetCameraView={(view) => engineRef.current?.setCameraView(view)}
           onPreviewCity={handlePreviewCity}
           onSelectHospital={handleSelectHospital}
           onStart={handleStart}
@@ -145,6 +151,7 @@ export default function App() {
           onTogglePause={() => engineRef.current?.togglePause()}
           onRestart={() => engineRef.current?.restartLevel()}
           onToggleMute={() => engineRef.current?.toggleMute()}
+          onToggleCameraView={() => engineRef.current?.toggleCameraView()}
           onToggleSiren={() => engineRef.current?.toggleSiren()}
           onTouchInput={handleTouchInput}
         />

@@ -1,15 +1,17 @@
 import {
-  ChevronLeft,
-  ChevronRight,
   Construction,
+  MoveHorizontal,
   Pause,
   RotateCcw,
+  ShieldAlert,
   Siren,
   Star,
+  Video,
   Volume2,
   VolumeX,
   Zap,
 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { HudSnapshot } from '../game/types';
 import { EcgMonitor } from './EcgMonitor';
 
@@ -18,6 +20,7 @@ interface HudOverlayProps {
   onTogglePause: () => void;
   onRestart: () => void;
   onToggleMute: () => void;
+  onToggleCameraView: () => void;
   onToggleSiren: () => void;
   onTouchInput: (partial: {
     left?: boolean;
@@ -33,9 +36,22 @@ export function HudOverlay({
   onTogglePause,
   onRestart,
   onToggleMute,
+  onToggleCameraView,
   onToggleSiren,
   onTouchInput,
 }: HudOverlayProps) {
+  const [isTouchDevice, setIsTouchDevice] = useState(false);
+
+  useEffect(() => {
+    const checkTouch = () => {
+      const coarse =
+        typeof window !== 'undefined' &&
+        (window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0);
+      setIsTouchDevice(coarse);
+    };
+    checkTouch();
+  }, []);
+
   const progressPct = Math.min(
     100,
     Math.max(0, (hud.distanceMeters / Math.max(1, hud.targetDistanceMeters)) * 100)
@@ -61,7 +77,7 @@ export function HudOverlay({
     hud.vehicleMode === 'helicopter_1122' || hud.vehicleMode === 'drone_1122';
 
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between safe-pad [--pad:0.625rem] sm:[--pad:1rem]">
+    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-2.5 sm:p-4">
       {/* Top Perimeter Row */}
       <div className="flex items-start justify-between gap-2">
         {/* Top-Left: Hospital, Google Maps rating, Distance & ECG */}
@@ -129,6 +145,23 @@ export function HudOverlay({
               tabIndex={-1}
               onClick={(e) => {
                 e.currentTarget.blur();
+                onToggleCameraView();
+              }}
+              aria-label={`Switch camera view (current: ${hud.cameraView === 'gta6' ? 'GTA 6' : 'Top-Down'})`}
+              className={`h-9 px-2.5 hud-panel rounded-md flex items-center gap-1.5 text-[11px] font-mono font-bold cursor-pointer whitespace-nowrap transition-colors ${
+                hud.cameraView === 'gta6'
+                  ? 'border border-pink-400/70 text-pink-200 hover:text-white'
+                  : 'text-slate-200 hover:text-white'
+              }`}
+            >
+              <Video className="w-3.5 h-3.5 shrink-0" />
+              <span>{hud.cameraView === 'gta6' ? 'GTA 6' : 'TOP'}</span>
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              onClick={(e) => {
+                e.currentTarget.blur();
                 onToggleMute();
               }}
               aria-label={hud.muted ? 'Unmute audio' : 'Mute audio'}
@@ -177,9 +210,28 @@ export function HudOverlay({
         </div>
       </div>
 
-      {/* Live Contextual Warnings (Karachi KMC Construction / Drift / Hydroplane) */}
-      <div className="flex flex-col items-center gap-1 pointer-events-none">
-        {hud.inKmcZone && (
+      {/* Live Contextual Warnings (Political Convoy Blockade / KMC / Drift / Wet) */}
+      <div className="flex flex-col items-center gap-1.5 pointer-events-none">
+        {hud.politicalBlockadeActive && (
+          <div className="hud-panel border border-red-400/70 rounded-lg px-4 py-2 text-center shadow-lg max-w-xs sm:max-w-sm w-full">
+            <div className="inline-flex items-center gap-1.5 text-red-300 font-display font-extrabold text-base md:text-lg tracking-wider uppercase">
+              <ShieldAlert className="w-4 h-4 shrink-0" />
+              Road Closed · Political Convoy
+            </div>
+            <div className="text-[11px] font-mono text-amber-200 mt-0.5">
+              {hud.sirenOn ? 'Siren clearing shoulder lane...' : 'TURN SIREN ON to part crowd!'}
+            </div>
+            <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden mt-1.5">
+              <div
+                className="h-full w-full bg-emerald-400 origin-left"
+                style={{
+                  transform: `scaleX(${Math.min(1, Math.max(0, hud.politicalClearProgress / 100))})`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+        {hud.inKmcZone && !hud.politicalBlockadeActive && (
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-amber-600/90 text-white font-display font-bold text-sm md:text-base tracking-wider uppercase shadow">
             <Construction className="w-4 h-4" />
             KMC Construction Zone · Road Dug Ahead
@@ -197,33 +249,15 @@ export function HudOverlay({
         )}
       </div>
 
-      {/* Bottom Perimeter Row: Comfortable Android Touch Controls + Speedometer */}
+      {/* Bottom Perimeter Row: Direct touch-screen drag steering (no arrow buttons on touch) + Siren/Nitro + Speedometer */}
       <div className="flex items-end justify-between gap-2 pb-1">
         <div className="flex items-center gap-2 pointer-events-auto">
-          <div className="flex md:hidden any-pointer-coarse:flex items-center gap-2">
-            <button
-              type="button"
-              aria-label="Steer left"
-              onPointerDown={() => onTouchInput({ left: true })}
-              onPointerUp={() => onTouchInput({ left: false })}
-              onPointerLeave={() => onTouchInput({ left: false })}
-              onPointerCancel={() => onTouchInput({ left: false })}
-              className="w-14 h-14 hud-panel rounded-xl flex items-center justify-center text-white active:bg-emerald-600/70"
-            >
-              <ChevronLeft className="w-7 h-7" />
-            </button>
-            <button
-              type="button"
-              aria-label="Steer right"
-              onPointerDown={() => onTouchInput({ right: true })}
-              onPointerUp={() => onTouchInput({ right: false })}
-              onPointerLeave={() => onTouchInput({ right: false })}
-              onPointerCancel={() => onTouchInput({ right: false })}
-              className="w-14 h-14 hud-panel rounded-xl flex items-center justify-center text-white active:bg-emerald-600/70"
-            >
-              <ChevronRight className="w-7 h-7" />
-            </button>
-          </div>
+          {isTouchDevice && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-2 hud-panel rounded-lg text-[11px] font-mono text-slate-200 pointer-events-none">
+              <MoveHorizontal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>Drag screen</span>
+            </div>
+          )}
 
           {!isAerial && (
             <button
@@ -255,7 +289,7 @@ export function HudOverlay({
             onPointerUp={() => onTouchInput({ nitro: false })}
             onPointerLeave={() => onTouchInput({ nitro: false })}
             onPointerCancel={() => onTouchInput({ nitro: false })}
-            className={`flex md:hidden any-pointer-coarse:flex pointer-events-auto w-14 h-14 rounded-xl border items-center justify-center ${
+            className={`md:hidden pointer-events-auto w-14 h-14 rounded-xl border flex items-center justify-center ${
               hud.nitroActive
                 ? 'bg-cyan-500 border-cyan-200 text-slate-950'
                 : 'hud-panel text-sky-300'

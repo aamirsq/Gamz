@@ -1,5 +1,5 @@
 import { BASE_ACCEL, BASE_TOP_SPEED, UPGRADES } from './config';
-import { LevelRewardBreakdown, UpgradeId, UpgradeLevels, VehicleMode } from './types';
+import { CameraView, CityId, LevelRewardBreakdown, UpgradeId, UpgradeLevels, VehicleMode } from './types';
 
 export function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
@@ -7,6 +7,96 @@ export function clamp(val: number, min: number, max: number): number {
 
 export function isAerialMode(mode: VehicleMode): boolean {
   return mode === 'helicopter_1122' || mode === 'drone_1122';
+}
+
+export function shouldShowQuaidPark(cityId: CityId, mode: VehicleMode): boolean {
+  return cityId === 'karachi' && mode === 'drone_1122';
+}
+
+export function shouldShowOrangeTrain(cityId: CityId): boolean {
+  return cityId === 'lahore';
+}
+
+export function shouldAllowFancyBus(cityId: CityId): boolean {
+  return cityId === 'karachi';
+}
+
+export function getRickshawBehaviorMultiplier(cityId: CityId): {
+  reactionDelayMult: number;
+  stubbornnessMult: number;
+  pullSpeedMult: number;
+  cutIntervalMult: number;
+  weaveAmpMult: number;
+} {
+  if (cityId === 'lahore') {
+    // Lahore rickshaws behave 50% better than Karachi rickshaws
+    return {
+      reactionDelayMult: 0.5,
+      stubbornnessMult: 0.5,
+      pullSpeedMult: 1.5,
+      cutIntervalMult: 1.5,
+      weaveAmpMult: 0.5,
+    };
+  }
+  if (cityId === 'islamabad') {
+    return {
+      reactionDelayMult: 0.45,
+      stubbornnessMult: 0.4,
+      pullSpeedMult: 1.6,
+      cutIntervalMult: 1.8,
+      weaveAmpMult: 0.4,
+    };
+  }
+  // Karachi baseline (most chaotic)
+  return {
+    reactionDelayMult: 1.0,
+    stubbornnessMult: 1.0,
+    pullSpeedMult: 1.0,
+    cutIntervalMult: 1.0,
+    weaveAmpMult: 1.0,
+  };
+}
+
+export function shouldAllowTrafficAccidents(levelNumber: number): boolean {
+  return levelNumber >= 4;
+}
+
+export function getTrafficAccidentRate(levelNumber: number): number {
+  if (!shouldAllowTrafficAccidents(levelNumber)) return 0;
+  return clamp(0.06 + (levelNumber - 4) * 0.025, 0.06, 0.2);
+}
+
+export function computeCollisionPenalty(
+  rawDamage: number,
+  currentCash: number,
+  isHazardBump: boolean
+): { cashPenalty: number; nextCash: number } {
+  const base = isHazardBump ? Math.round(rawDamage * 1.4) : Math.round(rawDamage * 3.0);
+  const cashPenalty = Math.max(isHazardBump ? 10 : 25, Math.min(85, base));
+  const safeCurrent = Math.max(0, Math.round(currentCash));
+  const deducted = Math.min(safeCurrent, cashPenalty);
+  return {
+    cashPenalty: deducted > 0 ? deducted : cashPenalty,
+    nextCash: Math.max(0, safeCurrent - cashPenalty),
+  };
+}
+
+export function shouldTriggerPoliticalBlockade(
+  remainingMeters: number,
+  hasBlockade: boolean,
+  alreadyTriggered: boolean
+): boolean {
+  return hasBlockade && !alreadyTriggered && remainingMeters <= 440 && remainingMeters >= 240;
+}
+
+export function advancePoliticalClearance(
+  current: number,
+  sirenOn: boolean,
+  sirenLevel: number,
+  dt: number
+): number {
+  const rate = sirenOn ? 24 + Math.max(0, sirenLevel) * 6 : 2.5;
+  return clamp(current + rate * Math.max(0, dt), 0, 100);
 }
 
 export function getVehicleModeStats(mode: VehicleMode) {
@@ -242,4 +332,60 @@ export function formatTimeSec(sec: number): string {
   const m = Math.floor(s / 60);
   const r = s % 60;
   return `${m}:${r.toString().padStart(2, '0')}`;
+}
+
+export function toggleCameraView(current: CameraView): CameraView {
+  return current === 'gta6' ? 'topdown' : 'gta6';
+}
+
+export interface PerspectiveParams {
+  worldX: number;
+  distAheadPx: number;
+  camX: number;
+  viewDepthPx: number;
+  vanishX: number;
+  horizonY: number;
+  groundBottomY: number;
+  roadBottomHalfW: number;
+  worldRoadHalfW: number;
+  k?: number;
+}
+
+export interface ProjectedPoint {
+  x: number;
+  y: number;
+  scale: number;
+  visible: boolean;
+}
+
+/**
+ * Projects simulation road coordinates (worldX relative to road center,
+ * distAheadPx >= 0 ahead of the player bumper) onto a 2.5D chase-cam screen.
+ * Scale maps nonlinearly from 1.0 at groundBottomY down to 0.0 at horizonY.
+ */
+export function projectPerspectivePoint(p: PerspectiveParams): ProjectedPoint {
+  const k = p.k ?? 4.6;
+  const viewDepth = Math.max(1, p.viewDepthPx);
+  const worldHalf = Math.max(1, p.worldRoadHalfW);
+
+  if (p.distAheadPx < -160 || p.distAheadPx > viewDepth * 1.15) {
+    return { x: p.vanishX, y: p.horizonY, scale: 0, visible: false };
+  }
+
+  const t = p.distAheadPx / viewDepth;
+  const rawInv = 1 / Math.max(0.18, 1 + t * k);
+  const horizonInv = 1 / (1 + k);
+  const scale = Math.max(0.01, (rawInv - horizonInv) / (1 - horizonInv));
+  const clampedScale = Math.min(1.55, scale);
+
+  const y = p.horizonY + (p.groundBottomY - p.horizonY) * clampedScale;
+  const relX = (p.worldX - p.camX) / worldHalf;
+  const x = p.vanishX + relX * p.roadBottomHalfW * clampedScale;
+
+  return {
+    x,
+    y,
+    scale: clampedScale,
+    visible: p.distAheadPx >= -140 && p.distAheadPx <= viewDepth,
+  };
 }

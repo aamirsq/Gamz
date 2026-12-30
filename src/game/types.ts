@@ -14,8 +14,12 @@ export type GamePhase =
   | 'victory'
   | 'gameover';
 
+export type CameraView = 'topdown' | 'gta6';
+
 export type VehicleKind =
   | 'sedan'
+  | 'taxi'
+  | 'uber'
   | 'motorcycle'
   | 'rickshaw'
   | 'qingqi'
@@ -28,7 +32,8 @@ export type HazardKind =
   | 'roadblock'
   | 'kmc_dig'
   | 'kmc_dirt'
-  | 'aerial_crane';
+  | 'aerial_crane'
+  | 'traffic_wreck';
 
 export type UpgradeId = 'engine' | 'siren' | 'suspension' | 'icu';
 
@@ -123,6 +128,7 @@ export interface LevelConfig {
   kmcDigRate: number;
   speedMult: number;
   parTimeSec: number;
+  hasPoliticalBlockade?: boolean;
 }
 
 export interface VehicleSpec {
@@ -196,6 +202,7 @@ export interface PlayerState {
   dirtTimer: number;
   skidIntensity: number;
   driftActive: boolean;
+  chassisDamage: number;
 }
 
 export interface LevelRewardBreakdown {
@@ -256,6 +263,10 @@ export interface HudSnapshot {
   puddleSlip: boolean;
   dirtBump: boolean;
   criticalAlert: boolean;
+  politicalBlockadeActive: boolean;
+  politicalClearProgress: number;
+  quaidParkVisible: boolean;
+  cameraView: CameraView;
   muted: boolean;
   upgrades: UpgradeLevels;
   highestLevel: number;
@@ -266,4 +277,5 @@ export interface SavedProgress {
   bestScore: number;
   highestLevel: number;
   muted: boolean;
+  cameraView?: CameraView;
 }
