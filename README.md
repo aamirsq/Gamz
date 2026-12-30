@@ -1,6 +1,6 @@
 # Rescue 1122: Rush Hour
 
-A top-down arcade driving game set on the roads of Islamabad, Lahore and Karachi. Get your patient to hospital before their vitals run out, and use your siren to clear the traffic.
+An emergency arcade driving game set on the roads of Islamabad, Lahore, and Karachi — playable in both **GTA 6-style chase view** and classic **Top-Down view**. Get your patient to the hospital before their vitals run out, and use your siren to clear the traffic.
 
 ![Title screen and gameplay on a phone](docs/screenshots.jpg)
 
@@ -15,24 +15,25 @@ A top-down arcade driving game set on the roads of Islamabad, Lahore and Karachi
 
 **Installing the APK:** open the downloaded file on your phone. Android will ask you to allow installs from your browser. Allow it, then tap **Install**.
 
-The app works without internet. The browser version does too, after the first visit.
+The app works without internet. The browser version does too, after the first visit, and automatically refreshes to the newest deployed version when you reload online.
 
 ## What's in the game
 
-- **7 levels, then endless mode.** Each run is longer and busier than the last.
-- **3 cities.** Islamabad's wide avenues, Lahore's smoggy Canal Road, and rainy Karachi with half the road dug up.
-- **4 vehicles.** Rescue 1122 van, air chopper, medical drone and the Edhi 115 Turbo.
-- **A siren that matters.** Cars ahead of you move aside. Rickshaws and buses take their time.
-- **Near misses pay.** Pass close to traffic without touching it to build a streak and earn cash.
-- **Upgrades between levels.** Engine, siren, suspension and ICU gear.
-- **16 hospitals** to choose from as your destination.
+- **Two camera views.** Toggle anytime between **GTA 6 chase view** (default) and classic **Top-Down** with the on-screen button or **V**.
+- **10 levels, then endless mode.** Each run is longer and busier than the last, with hard-level political rally road closures.
+- **3 distinct cities.** Clean futuristic Islamabad (Margalla Hills & Faisal Mosque), Lahore (with the passing Orange Line metro train & calmer rickshaws), and rainy dusk Karachi (KMC digging zones, fancy truck-art buses, and drone-only Quaid Park / Mazar-e-Quaid).
+- **4 vehicles.** Rescue 1122 van, air chopper, medical drone, and the Fast & Furious-style Edhi 115 Turbo.
+- **Living traffic & accidents.** Taxis, Ubers, auto-rickshaws, Qingqis, weaving motorcycles, VIP escorts, fancy Karachi buses, and later-stage traffic collisions.
+- **A siren & consequences that matter.** Vehicles pull over inside your siren cone; crashing visibly damages your ambulance and deducts cash.
+- **Upgrades & 17 hospitals.** Choose from major and minor hospitals (including Sughra Shafi Medical Complex) with Google Maps ratings, and upgrade engine, siren, suspension, and ICU gear between levels.
 
 ## Controls
 
 | Action | Phone | Keyboard |
 | --- | --- | --- |
-| Steer | Left and right buttons | A / D or arrow keys |
+| Steer | Drag anywhere on screen | A / D or arrow keys |
 | Speed up / brake | Automatic | W / S or arrow keys |
+| Switch camera | GTA 6 / TOP button | V |
 | Nitro | Hold the lightning button | Shift |
 | Siren on/off | Siren button | Space |
 | Pause | Pause button, or Android Back | P or Esc |

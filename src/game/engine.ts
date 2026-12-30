@@ -284,7 +284,7 @@ export class RescueGameEngine {
     qpImg.onload = () => {
       this.quaidParkLoaded = true;
     };
-    qpImg.src = '/assets/landmarks/mazar_quaid.jpg';
+    qpImg.src = 'assets/landmarks/mazar_quaid.jpg';
     this.quaidParkImg = qpImg;
   }
 
